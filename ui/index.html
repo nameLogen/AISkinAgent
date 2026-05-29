@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Cocos AI Skin</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Sidebar: Configuration -->
+  <aside class="sidebar">
+    <div class="sidebar-header">
+      <h1>🎨 Cocos AI Skin</h1>
+      <p>Cocos Creator 2.x 自动换皮工具</p>
+    </div>
+
+    <div class="form-group">
+      <label>项目路径</label>
+      <div class="input-row">
+        <input type="text" id="projectPath" placeholder="G:/ccProjects/aed/aedclient/GameWord" />
+        <button class="btn" onclick="selectDirectory('projectPath')">浏览</button>
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label>Prefab 选择</label>
+      <div class="radio-group">
+        <label><input type="radio" name="prefabMode" value="file" checked onchange="updatePrefabMode()"> 单文件</label>
+        <label><input type="radio" name="prefabMode" value="dir" onchange="updatePrefabMode()"> 目录</label>
+      </div>
+      <div class="input-row">
+        <input type="text" id="prefabPath" placeholder="assets/resources/Prefab/ActivityPanel/ActivityPre.prefab" />
+        <button class="btn" id="prefabBrowseBtn" onclick="selectPrefab()">浏览</button>
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label>风格描述 (Prompt)</label>
+      <textarea id="prompt" placeholder="暗金色调，水晶质感，奇幻风格"></textarea>
+    </div>
+
+    <div class="form-group">
+      <label>API Key</label>
+      <input type="password" id="apiKey" placeholder="sk-..." />
+    </div>
+
+    <div class="form-group">
+      <label>API 基础 URL（可选）</label>
+      <input type="text" id="apiUrl" placeholder="https://api.openai.com" />
+    </div>
+
+    <div class="form-group">
+      <label>选项</label>
+      <div class="checkbox-group">
+        <label><input type="checkbox" id="mock"> Mock 模式</label>
+        <label><input type="checkbox" id="dryRun" checked> Dry Run</label>
+        <label><input type="checkbox" id="skipColors"> 跳过颜色</label>
+        <label><input type="checkbox" id="autoSelect" checked> 自动选择</label>
+        <label><input type="checkbox" id="refreshCache"> 刷新缓存</label>
+        <label><input type="checkbox" id="force"> 强制重新生成</label>
+        <label><input type="checkbox" id="useTargetColor"> 指定目标色</label>
+        <label><input type="checkbox" id="enableLayoutAdvisor"> AI布局顾问</label>
+      </div>
+    </div>
+
+    <div class="form-group" id="targetColorGroup" style="display:none;">
+      <label>目标颜色</label>
+      <div class="input-row">
+        <input type="color" id="targetColor" value="#FFD700" />
+        <input type="text" id="targetColorHex" value="#FFD700" style="flex:1;" onchange="document.getElementById('targetColor').value=this.value" />
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label>并发数</label>
+      <input type="number" id="concurrency" value="4" min="1" max="16" style="width:80px;" />
+    </div>
+
+    <div class="form-group">
+      <label>失败重试次数</label>
+      <input type="number" id="retries" value="2" min="0" max="10" style="width:80px;" />
+      <span style="color:var(--text-dim);font-size:12px;margin-left:8px;">单组件 AI 生成失败后的重试次数（0 = 不重试）</span>
+    </div>
+
+    <div class="run-section">
+      <button class="btn btn-primary" id="runBtn" onclick="run()">
+        ▶ 开始换皮
+      </button>
+    </div>
+  </aside>
+
+  <!-- Main: Output -->
+  <main class="main">
+    <div class="tabs">
+      <div class="tab active" onclick="switchTab('terminal')">🖥 终端输出</div>
+      <div class="tab" onclick="switchTab('diff')">📊 Diff 报告</div>
+      <div class="tab" onclick="switchTab('history')">📁 历史任务</div>
+      <div class="tab" onclick="switchTab('versions')">🏷 版本管理</div>
+    </div>
+
+    <div id="panel-terminal" class="panel active">
+      <div class="terminal" id="terminal"></div>
+    </div>
+
+    <div id="panel-diff" class="panel">
+      <iframe class="diff-preview" id="diffFrame" src="about:blank"></iframe>
+    </div>
+
+    <div id="panel-history" class="panel">
+      <div id="historyToolbar" style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center;">
+        <span style="color:var(--text-dim);font-size:13px;">点击任务可查看 Diff 报告和布局调整详情。</span>
+        <button class="btn" onclick="loadHistory()" style="margin-left:auto;">🔄 刷新</button>
+      </div>
+      <div class="results-list" id="historyList">
+        <p style="color:var(--text-dim);padding:20px;">暂无历史任务，请先运行换皮流程。</p>
+      </div>
+    </div>
+
+    <div id="panel-versions" class="panel">
+      <div id="versionsToolbar" style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center;">
+        <span style="color:var(--text-dim);font-size:13px;">管理已生成的资源版本，标记正式版本后下次会自动跳过。</span>
+        <button class="btn" onclick="loadVersions()" style="margin-left:auto;">🔄 刷新</button>
+      </div>
+      <div class="results-list" id="versionsList">
+        <p style="color:var(--text-dim);padding:20px;">暂无版本记录，请先运行换皮流程。</p>
+      </div>
+    </div>
+  </main>
+
+  <script src="main.js"></script>
+</body>
+</html>

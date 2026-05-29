@@ -1,0 +1,36 @@
+{
+  "productName": "Cocos AI Skin",
+  "version": "0.1.0",
+  "identifier": "com.cocos-ai-skin.app",
+  "build": {
+    "beforeDevCommand": "node scripts/dev-server.js",
+    "beforeBuildCommand": "",
+    "frontendDist": "../ui",
+    "devUrl": "http://localhost:1420"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "Cocos AI Skin",
+        "width": 1400,
+        "height": 900,
+        "minWidth": 1000,
+        "minHeight": 700,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null,
+      "dangerousDisableAssetCspModification": true
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.ico"
+    ]
+  }
+}

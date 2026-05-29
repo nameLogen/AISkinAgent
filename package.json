@@ -1,0 +1,40 @@
+{
+  "name": "cocos-ai-skin",
+  "version": "0.1.0",
+  "description": "Cocos Creator 2.x AI UI Skin Generator",
+  "main": "dist/cli/index.js",
+  "scripts": {
+    "dev": "tsx src/cli/index.ts",
+    "build": "tsc",
+    "test": "vitest",
+    "test:run": "vitest run",
+    "mock": "tsx src/cli/index.ts --mock",
+    "typecheck": "tsc --noEmit",
+    "test:api": "tsx scripts/test-api.ts",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build"
+  },
+  "keywords": [
+    "cocos",
+    "ai",
+    "ui",
+    "skin"
+  ],
+  "author": "",
+  "license": "MIT",
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0",
+    "@types/node": "^20.0.0",
+    "http-server": "^14.1.1",
+    "serve": "^14.2.6",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0",
+    "vitest": "^1.0.0"
+  },
+  "dependencies": {
+    "glob": "^13.0.6",
+    "p-limit": "^5.0.0",
+    "sharp": "^0.33.0"
+  }
+}
