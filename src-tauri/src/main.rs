@@ -3,6 +3,7 @@
 
 use serde::Serialize;
 use std::path::PathBuf;
+use base64::Engine;
 use std::process::Stdio;
 use tauri::Emitter;
 use tauri_plugin_dialog::DialogExt;
@@ -45,6 +46,7 @@ struct CliResult {
     exit_code: i32,
     stdout: String,
     stderr: String,
+    output_json: Option<String>,
 }
 
 /// Select a project directory
@@ -97,18 +99,18 @@ async fn run_cli(
     }
     let cwd = cwd.to_path_buf();
 
-    // Build command: npx tsx src/cli/index.ts <args...>
-    // Use cmd /c on Windows so .cmd files are resolved correctly
+    // Build command: node dist/cli/index.js <args...>
+    // Use cmd /c on Windows so node is resolved correctly
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut c = Command::new("cmd");
-        c.arg("/c").arg("npx").arg("tsx").arg("src/cli/index.ts");
+        c.arg("/c").arg("node").arg("dist/cli/index.js");
         c
     };
     #[cfg(not(target_os = "windows"))]
     let mut cmd = {
-        let mut c = Command::new("npx");
-        c.arg("tsx").arg("src/cli/index.ts");
+        let mut c = Command::new("node");
+        c.arg("dist/cli/index.js");
         c
     };
 
@@ -153,10 +155,23 @@ async fn run_cli(
 
     let status = child.wait().await.map_err(|e| e.to_string())?;
 
+    // Try to read the output JSON file directly and return its content
+    let output_json = if let Some(output_flag_idx) = args.iter().position(|a| a == "--output-json") {
+        if let Some(output_path) = args.get(output_flag_idx + 1) {
+            let abs = cwd.join(output_path);
+            tokio::fs::read_to_string(&abs).await.ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok(CliResult {
         exit_code: status.code().unwrap_or(-1),
         stdout: stdout_str,
         stderr: stderr_str,
+        output_json,
     })
 }
 
@@ -208,7 +223,17 @@ async fn list_workspace_tasks() -> Result<Vec<String>, String> {
     Ok(dirs)
 }
 
-/// Open a directory in the system file manager
+/// Read an image file and return base64 encoded content
+#[tauri::command]
+async fn read_image_base64(path: String) -> Result<String, String> {
+    let abs = resolve_path(&path)?;
+    let bytes = tokio::fs::read(&abs)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(&bytes))
+}
+
+/// Open a directory or select a file in the system file manager
 #[tauri::command]
 async fn open_directory(path: String) -> Result<(), String> {
     // Convert relative paths to absolute so explorer/shell opens the right folder
@@ -221,22 +246,35 @@ async fn open_directory(path: String) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        Command::new("explorer")
-            .arg(abs_path)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        // Normalize path separators for Windows explorer
+        let path_str = abs_path.to_string_lossy().replace('/', "\\");
+        let is_file = abs_path.is_file();
+        if is_file {
+            // Open parent directory and select the file
+            Command::new("explorer")
+                .arg("/select,")
+                .arg(&path_str)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        } else {
+            Command::new("explorer")
+                .arg(path_str)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
     }
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
-            .arg(&path)
+            .arg("-R")
+            .arg(&abs_path)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
     #[cfg(target_os = "linux")]
     {
         Command::new("xdg-open")
-            .arg(&path)
+            .arg(&abs_path)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
@@ -256,6 +294,7 @@ fn main() {
             write_file,
             list_workspace_tasks,
             open_directory,
+            read_image_base64,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -252,21 +252,26 @@ export class PrefabParser {
 
     for (const prop of properties) {
       const value = compObj[prop];
-      if (value && typeof value === 'object' && '__uuid__' in value) {
-        const uuid = (value as Record<string, string>)['__uuid__'];
-        if (uuid) {
-          results.push({
-            nodeId,
-            nodeName,
-            componentType: type,
-            spriteFrameUuid: uuid,
-            propertyPath: prop,
-            size,
-            color,
-            isSliced,
-            isHidden,
-          });
-        }
+      let uuid: string | undefined;
+      if (typeof value === 'string' && value.length > 0) {
+        // Direct UUID string (Cocos 2.x sometimes stores UUID as plain string)
+        uuid = value;
+      } else if (value && typeof value === 'object' && '__uuid__' in value) {
+        // Object form: { __uuid__: "..." }
+        uuid = (value as Record<string, string>)['__uuid__'];
+      }
+      if (uuid) {
+        results.push({
+          nodeId,
+          nodeName,
+          componentType: type,
+          spriteFrameUuid: uuid,
+          propertyPath: prop,
+          size,
+          color,
+          isSliced,
+          isHidden,
+        });
       }
     }
   }

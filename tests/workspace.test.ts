@@ -53,7 +53,8 @@ describe('WorkspaceManager', () => {
   });
 
   it('should auto-cleanup old tasks', async () => {
-    // Create multiple task directories
+    // Create multiple task directories with a small delay between them
+    // to ensure mtime differences on Windows
     for (let i = 0; i < 15; i++) {
       const ws = new WorkspaceManager({
         root: tmpRoot,
@@ -61,12 +62,16 @@ describe('WorkspaceManager', () => {
         projectPath: '/fake/project',
       });
       await ws.init();
+      await new Promise(r => setTimeout(r, 5));
     }
 
-    // Run cleanup with max 10 tasks
-    await WorkspaceManager.autoCleanup(tmpRoot, 10);
+    // Wait enough time for age threshold
+    await new Promise(r => setTimeout(r, 50));
+
+    // Run cleanup: max age 20ms, max count 10
+    await WorkspaceManager.autoCleanup(tmpRoot, 20, 10);
 
     const entries = await readdir(tmpRoot);
     expect(entries.length).toBeLessThanOrEqual(10);
-  });
+  }, 15000);
 });

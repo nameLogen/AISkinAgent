@@ -1,4 +1,6 @@
 import { readFileSync, existsSync } from 'fs';
+import { readFile } from 'fs/promises';
+import { writeFile } from 'fs/promises';
 import { join, basename, dirname, relative } from 'path';
 import { createInterface, Interface as ReadlineInterface } from 'readline/promises';
 import { stdin, stdout } from 'process';
@@ -11,13 +13,14 @@ import { LayoutTransformer } from '../transformer/layout.js';
 import { WorkspaceManager } from '../workspace/manager.js';
 import { DiffReporter } from '../report/diff.js';
 import { VersionManager } from '../workspace/versioning.js';
-import { FatalError } from '../errors/types.js';
-import { Image2Adapter } from '../generator/adapters/image2.js';
-import { MockGenerator } from '../generator/adapters/mock.js';
+import { FatalError, RetryableError, PartialError } from '../errors/types.js';
+import { ProjectStateManager, computeStyleVersionId } from '../project-state/manager.js';
+import { ErrorHandler } from '../errors/handler.js';
 import { AssetResolver } from '../resolver/asset.js';
 import { ComponentMapRenderer } from '../renderer/map.js';
 import { inferTargetHue, shiftHueToward, rgbToHsl } from './color-utils.js';
 import type { AISkinGenerator } from '../generator/interface.js';
+import type { Logger } from '../logger.js';
 import sharp from 'sharp';
 
 export interface ProcessOptions {
@@ -40,6 +43,16 @@ export interface ProcessOptions {
   apiBaseUrl?: string;
   /** 是否启用布局顾问 */
   enableLayoutAdvisor?: boolean;
+  /** 创意自由度 1-10（1=完全保留原形状，10=允许AI自由发挥） */
+  creativity?: number;
+  /** 预览图数量（0=跳过预览，直接生成组件；默认4） */
+  previewCount?: number;
+  /** 结构化日志器 */
+  logger?: Logger;
+  /** 模型类型，用于风格版本计算 */
+  model?: string;
+  /** 组件独立配置文件路径（JSON） */
+  componentConfig?: string;
 }
 
 export interface ProcessResult {
@@ -53,6 +66,10 @@ export interface ProcessResult {
   warnings?: string[];
   /** 布局调整建议（如果有） */
   layoutAdvicePath?: string;
+  /** 当前风格版本 ID */
+  styleVersionId?: string;
+  /** 本次跳过的 UUID 列表（项目级正式化缓存命中） */
+  skippedUuids?: string[];
 }
 
 async function promptSelection(rl: ReadlineInterface, message: string, max: number): Promise<number> {
@@ -67,7 +84,21 @@ async function promptSelection(rl: ReadlineInterface, message: string, max: numb
 }
 
 export async function processPrefab(options: ProcessOptions): Promise<ProcessResult> {
-  const { prefabPath, projectPath, prompt, workspace, generator, assetResolver, autoSelect, dryRun, skipColors, concurrency } = options;
+  const { prefabPath, projectPath, prompt, workspace, generator, assetResolver, autoSelect, dryRun, skipColors, concurrency, creativity, componentConfig } = options;
+  const noopLogger: Logger = { trace: () => {}, debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatal: () => {}, child: () => noopLogger };
+  const log = options.logger ?? noopLogger;
+
+  const errorHandler = new ErrorHandler({
+    onFatal: async (err) => {
+      log.error(`Fatal error: ${err.message}`, { context: err.context });
+    },
+    onPartial: async (err) => {
+      log.warn(`Partial error: ${err.componentName ?? 'unknown'}: ${err.message}`);
+    },
+    onRetryable: async (err, attempt) => {
+      log.info(`Retryable error (attempt ${attempt}/${err.maxRetries}): ${err.message}`);
+    },
+  });
 
   const parser = new PrefabParser();
   const metaGen = new MetaGenerator();
@@ -89,40 +120,47 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
       refs: parseResult.spriteFrames,
       assetResolver,
       outputPath: componentMapPath,
+      layouts: parseResult.layouts.nodes,
     });
 
-    // 3. Generate style previews
-    const previewCount = 4;
-    const componentMapImage = readFileSync(componentMapPath);
-    const previews = await generator.generatePreview(componentMapImage, {
-      prompt,
-      count: previewCount,
-      width: 1024,
-      height: 1024,
-    });
+    // 3. Generate style previews (optional)
+    const previewCount = typeof options.previewCount === 'number' ? options.previewCount : 0;
+    let selectedPreviewBuffer: Buffer | undefined;
 
-    const previewPaths: string[] = [];
-    const { writeFile } = await import('fs/promises');
-    for (let i = 0; i < previews.length; i++) {
-      const path = join(workspace.getTaskDir(), `preview-${i + 1}.png`);
-      await writeFile(path, previews[i]);
-      previewPaths.push(path);
-    }
+    if (previewCount > 0) {
+      const componentMapImage = readFileSync(componentMapPath);
+      const previews = await errorHandler.handle(() =>
+        generator.generatePreview(componentMapImage, {
+          prompt,
+          count: previewCount,
+          width: 1024,
+          height: 1024,
+        })
+      );
 
-    // 4. Select preview
-    let selectedIndex: number;
-    if (autoSelect !== undefined) {
-      selectedIndex = autoSelect;
-      if (selectedIndex < 0 || selectedIndex >= previewCount) {
-        throw new FatalError(`Invalid auto-select value: ${selectedIndex + 1}, must be 1-${previewCount}`);
+      const previewPaths: string[] = [];
+      const { writeFile } = await import('fs/promises');
+      for (let i = 0; i < previews.length; i++) {
+        const path = join(workspace.getTaskDir(), `preview-${i + 1}.png`);
+        await writeFile(path, previews[i]);
+        previewPaths.push(path);
       }
-    } else {
-      const rl = createInterface({ input: stdin, output: stdout });
-      selectedIndex = await promptSelection(rl, 'Enter preview number', previewCount);
-      rl.close();
+
+      // 4. Select preview
+      let selectedIndex: number;
+      if (autoSelect !== undefined) {
+        selectedIndex = autoSelect;
+        if (selectedIndex < 0 || selectedIndex >= previewCount) {
+          throw new FatalError(`Invalid auto-select value: ${selectedIndex + 1}, must be 1-${previewCount}`);
+        }
+      } else {
+        const rl = createInterface({ input: stdin, output: stdout });
+        selectedIndex = await promptSelection(rl, 'Enter preview number', previewCount);
+        rl.close();
+      }
+      const selectedPreviewPath = previewPaths[selectedIndex];
+      selectedPreviewBuffer = readFileSync(selectedPreviewPath);
     }
-    const selectedPreviewPath = previewPaths[selectedIndex];
-    const selectedPreviewBuffer = readFileSync(selectedPreviewPath);
 
     // 4.5. Layout Advisor: get layout adjustment suggestions
     let layoutPatches: Map<string, import('../transformer/layout.js').LayoutPatch> | undefined;
@@ -131,16 +169,18 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
 
     if (options.enableLayoutAdvisor && options.apiKey) {
       try {
-        console.log('   🤖 Consulting layout advisor...');
+        log.info('🤖 Consulting layout advisor...');
         const advisor = new LayoutAdvisor({
           apiKey: options.apiKey,
           baseUrl: options.apiBaseUrl,
         });
 
-        const advice = await advisor.getAdvice({
-          prompt: options.prompt,
-          layoutText,
-        });
+        const advice = await errorHandler.handle(() =>
+          advisor.getAdvice({
+            prompt: options.prompt,
+            layoutText,
+          })
+        );
 
         layoutAdviceResult = advice;
 
@@ -148,7 +188,7 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
           const transformer = new LayoutTransformer();
           layoutPatches = transformer.transform(parseResult.layouts.nodes, advice);
 
-          console.log(`   📐 Layout adjustments: ${advice.adjustments.length} nodes`);
+          log.info(`📐 Layout adjustments: ${advice.adjustments.length} nodes`);
           for (const adj of advice.adjustments) {
             const detail = adj.action === 'resize'
               ? `→ ${adj.width}x${adj.height}`
@@ -157,10 +197,10 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
               : adj.action === 'reposition'
               ? `→ ${adj.target}`
               : `→ scale(${adj.scaleX}, ${adj.scaleY})`;
-            console.log(`      • ${adj.nodeName}: ${adj.action} ${detail}`);
+            log.debug(`  • ${adj.nodeName}: ${adj.action} ${detail}`);
           }
         } else {
-          console.log('   📐 No layout adjustments suggested');
+          log.info('📐 No layout adjustments suggested');
         }
 
         // Save advice to workspace for review
@@ -171,7 +211,7 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
           'utf-8'
         );
       } catch (err) {
-        console.warn(`   ⚠️ Layout advisor failed: ${err instanceof Error ? err.message : String(err)}`);
+        log.warn(`Layout advisor failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
@@ -184,33 +224,92 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
       ref: (typeof parseResult.spriteFrames)[0];
       newImagePath: string;
       newMetaPath: string;
+      prompt?: string;
+      creativity?: number;
+      oldSize?: { width: number; height: number };
+      newSize?: { width: number; height: number };
     }> = [];
 
     const originalsDir = join(workspace.getTaskDir(), 'originals');
     await mkdir(originalsDir, { recursive: true });
 
-    // Deduplicate by spriteFrameUuid to avoid generating the same image multiple times
+    // Deduplicate by spriteFrameUuid and filter library assets (engine built-in)
     const uniqueUuids = new Map<string, typeof parseResult.spriteFrames[0]>();
+    let librarySkipCount = 0;
     for (const ref of parseResult.spriteFrames) {
+      const sourcePath = assetResolver.resolve(ref.spriteFrameUuid);
+      if (sourcePath) {
+        const rel = relative(projectPath, sourcePath);
+        if (rel.startsWith('library/') || rel.startsWith('library\\')) {
+          librarySkipCount++;
+          continue;
+        }
+      }
       if (!uniqueUuids.has(ref.spriteFrameUuid)) {
         uniqueUuids.set(ref.spriteFrameUuid, ref);
       }
     }
+    if (librarySkipCount > 0) {
+      log.info(`  Skipped ${librarySkipCount} library assets (engine built-in)`);
+    }
+
+    // Initialize project-level state manager
+    const projectState = new ProjectStateManager(projectPath);
+    await projectState.init();
+
+    // Compute current style version for skip detection
+    const modelType = options.model ?? 'mock';
+    const currentStyleId = computeStyleVersionId(
+      prompt,
+      modelType,
+      creativity ?? 5,
+      options.apiBaseUrl ?? ''
+    );
+    log.info(`Style version: ${currentStyleId} (model=${modelType}, creativity=${creativity ?? 5})`);
 
     // Initialize version manager (global across tasks)
     const versionManager = new VersionManager(workspace.getWorkspaceRoot());
     await versionManager.init();
 
-    const uuidToGenerated = new Map<string, { newImagePath: string; newMetaPath: string; skipped?: boolean; versionId?: number; failed?: boolean }>();
-    const versionInfo = new Map<string, { skipped: boolean; versionId?: number; failed?: boolean; error?: string; retries?: number }>();
+    const uuidToGenerated = new Map<string, { newImagePath: string; newMetaPath: string; skipped?: boolean; versionId?: number; failed?: boolean; projectSkipped?: boolean; formalizedMismatch?: boolean; prompt?: string; creativity?: number; oldSize?: { width: number; height: number }; newSize?: { width: number; height: number } }>();
+    const versionInfo = new Map<string, { skipped: boolean; versionId?: number; failed?: boolean; error?: string; retries?: number; projectSkipped?: boolean; formalizedMismatch?: boolean }>();
     const warnings: string[] = [];
+    const skippedUuids: string[] = [];
 
     const { forceRegenerate } = options;
     const MAX_RETRIES = Math.max(0, options.retries ?? 2);
 
+    // Load per-component config if provided
+    let componentConfigMap = new Map<string, { prompt?: string; creativity?: number; newSize?: string }>();
+    if (componentConfig && existsSync(componentConfig)) {
+      try {
+        const configRaw = await readFile(componentConfig, 'utf-8');
+        const configJson = JSON.parse(configRaw);
+        if (configJson.components && Array.isArray(configJson.components)) {
+          for (const c of configJson.components) {
+            if (c.uuid) {
+              componentConfigMap.set(c.uuid, {
+                prompt: c.prompt,
+                creativity: c.creativity !== undefined ? Number(c.creativity) : undefined,
+                newSize: c.newSize,
+              });
+            }
+          }
+        }
+        log.info(`Loaded component config: ${componentConfigMap.size} components`);
+      } catch (err) {
+        log.warn(`Failed to load component config: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
     const generateTasks = Array.from(uniqueUuids.entries()).map(([uuid, ref]) =>
       limit(async () => {
         try {
+          const compCfg = componentConfigMap.get(uuid);
+          let componentPrompt = compCfg?.prompt?.trim() || prompt;
+          let compCreativity = compCfg?.creativity ?? creativity;
+          let finalImage: Buffer | null = null;
+
           const sourcePath = assetResolver.resolve(uuid);
           if (!sourcePath) {
             warnings.push(`Unresolved spriteFrame: ${ref.nodeName} (${ref.componentType}.${ref.propertyPath}) → UUID ${uuid.slice(0, 8)}...`);
@@ -223,29 +322,83 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
           const outputMetaPath = outputImagePath + '.meta';
           await mkdir(dirname(outputImagePath), { recursive: true });
 
-          const hasActive = versionManager.hasActiveVersion(uuid);
           let skipped = false;
+          let projectSkipped = false;
+          let formalizedMismatch = false;
           let versionId: number | undefined;
 
-          if (hasActive && !forceRegenerate) {
-            // Reuse active version
+          // 1. Check project-level formalization (highest priority skip)
+          const formalizedAsset = projectState.getFormalizedAsset(uuid);
+          if (!forceRegenerate && formalizedAsset) {
+            const projectImagePath = join(projectPath, formalizedAsset.relativePath);
+            const projectMetaPath = projectImagePath + '.meta';
+            if (existsSync(projectImagePath)) {
+              await copyFile(projectImagePath, outputImagePath);
+            } else {
+              await copyFile(sourcePath, outputImagePath);
+            }
+            if (existsSync(projectMetaPath)) {
+              await copyFile(projectMetaPath, outputMetaPath);
+            } else {
+              await metaGen.generatePlain({
+                outputPath: outputMetaPath,
+                borders: ref.isSliced ? { top: 10, bottom: 10, left: 10, right: 10 } : undefined,
+              });
+            }
+            skipped = true;
+            projectSkipped = true;
+            skippedUuids.push(uuid);
+
+            if (formalizedAsset.versionId !== currentStyleId) {
+              formalizedMismatch = true;
+              log.info(`⏭️ Skipped ${ref.nodeName} (formalized, ⚠️ style mismatch: ${formalizedAsset.versionId.slice(0, 8)} vs ${currentStyleId.slice(0, 8)})`);
+            } else {
+              log.info(`⏭️ Skipped ${ref.nodeName} (formalized, style match)`);
+            }
+          }
+          // 2. Check workspace-level active version (secondary skip)
+          else if (!forceRegenerate && versionManager.hasActiveVersion(uuid)) {
             const activePaths = versionManager.getActiveVersionPath(uuid)!;
             await copyFile(activePaths.imagePath, outputImagePath);
             await copyFile(activePaths.metaPath, outputMetaPath);
             skipped = true;
             versionId = versionManager.getRecord(uuid)?.activeVersionId ?? undefined;
+            log.info(`⏭️ Skipped ${ref.nodeName} (workspace cache, v${versionId})`);
+            log.info(`   UUID: ${uuid}`);
+            log.info(`   Source: ${sourcePath}`);
+            log.info(`   Active path: ${activePaths.imagePath}`);
           } else {
             // Generate new version with retry + fallback
             const sourceImage = readFileSync(sourcePath);
 
-            let componentPrompt = prompt;
             if (ref.isSliced) {
               componentPrompt += ' (preserve 9-slice borders, keep edge/corner regions intact for stretching)';
             }
 
-            let finalImage: Buffer | null = null;
+            // Parse custom size from component config
+            let genWidth = ref.size?.width ?? 256;
+            let genHeight = ref.size?.height ?? 256;
+            if (compCfg?.newSize) {
+              const sizeParts = compCfg.newSize.split(/[x×]/i).map(Number);
+              if (sizeParts.length >= 2 && !isNaN(sizeParts[0]) && sizeParts[0] > 0 && !isNaN(sizeParts[1]) && sizeParts[1] > 0) {
+                genWidth = sizeParts[0];
+                genHeight = sizeParts[1];
+              }
+            }
+
+            finalImage = null;
             let lastError: Error | null = null;
             let retriesDone = 0;
+
+            log.info(`🎨 Generating: ${ref.nodeName} (${ref.componentType})`);
+            log.info(`   UUID: ${uuid}`);
+            log.info(`   Source: ${sourcePath}`);
+            log.info(`   Prompt: ${componentPrompt}`);
+            log.info(`   Creativity: ${compCreativity}`);
+            log.info(`   Size: ${genWidth}x${genHeight} (original: ${ref.size?.width ?? '?'}x${ref.size?.height ?? '?'})`);
+            if (compCfg?.newSize) {
+              log.info(`   Custom size override: ${compCfg.newSize}`);
+            }
 
             for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
               try {
@@ -253,27 +406,35 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
                   sourceImage,
                   referenceImage: selectedPreviewBuffer,
                   prompt: componentPrompt,
-                  width: ref.size?.width ?? 256,
-                  height: ref.size?.height ?? 256,
+                  width: genWidth,
+                  height: genHeight,
+                  creativity: compCreativity,
                 });
+
+                log.info(`   ✅ Generated successfully (${newImage.length} bytes)`);
 
                 // Scale generated image back to original dimensions if AI returned a different size
                 finalImage = newImage;
                 try {
-                  const sourceMeta = await sharp(sourceImage).metadata();
-                  const generatedMeta = await sharp(newImage).metadata();
-                  if (
-                    sourceMeta.width && sourceMeta.height &&
-                    generatedMeta.width && generatedMeta.height &&
-                    (generatedMeta.width !== sourceMeta.width || generatedMeta.height !== sourceMeta.height)
-                  ) {
-                    finalImage = await sharp(newImage)
-                      .resize(sourceMeta.width, sourceMeta.height, { fit: 'fill' })
-                      .png()
-                      .toBuffer();
-                  }
+                  finalImage = await restoreAlphaChannel(sourceImage, newImage, creativity);
                 } catch {
-                  // If sharp fails, use original generated image
+                  // If alpha restoration fails, use resized generated image
+                  try {
+                    const sourceMeta = await sharp(sourceImage).metadata();
+                    const generatedMeta = await sharp(newImage).metadata();
+                    if (
+                      sourceMeta.width && sourceMeta.height &&
+                      generatedMeta.width && generatedMeta.height &&
+                      (generatedMeta.width !== sourceMeta.width || generatedMeta.height !== sourceMeta.height)
+                    ) {
+                      finalImage = await sharp(newImage)
+                        .resize(sourceMeta.width, sourceMeta.height, { fit: 'fill' })
+                        .png()
+                        .toBuffer();
+                    }
+                  } catch {
+                    // use original generated image
+                  }
                 }
 
                 break; // Success
@@ -282,7 +443,7 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
                 retriesDone = attempt + 1;
                 if (attempt < MAX_RETRIES) {
                   const delay = 1000 * Math.pow(2, attempt);
-                  console.log(`   ⏳ Retry ${attempt + 1}/${MAX_RETRIES} for ${ref.nodeName} after ${delay}ms...`);
+                  log.info(`⏳ Retry ${attempt + 1}/${MAX_RETRIES} for ${ref.nodeName} after ${delay}ms...`);
                   await new Promise(r => setTimeout(r, delay));
                 }
               }
@@ -290,6 +451,7 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
 
             if (finalImage) {
               await writeFile(outputImagePath, finalImage);
+              log.info(`   💾 Saved to: ${outputImagePath}`);
 
               const sourceMetaPath = assetResolver.getMetaPath(uuid);
               if (sourceMetaPath && existsSync(sourceMetaPath)) {
@@ -317,6 +479,7 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
               const vInfo = await versionManager.createVersion(uuid, relativePath, finalImage, metaBuffer, prompt, taskIdStr);
               versionId = vInfo.id;
             } else {
+              log.error(`   ❌ Generation failed after ${MAX_RETRIES} retries: ${lastError?.message}`);
               // Fallback: copy original image to output
               await copyFile(sourcePath, outputImagePath);
               const sourceMetaPath = assetResolver.getMetaPath(uuid);
@@ -338,10 +501,32 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
           await mkdir(dirname(originalDest), { recursive: true });
           await copyFile(sourcePath, originalDest);
 
-          uuidToGenerated.set(uuid, { newImagePath: outputImagePath, newMetaPath: outputMetaPath, skipped, versionId });
-          versionInfo.set(uuid, { skipped, versionId });
+          // Read generated image size
+          let newSize = { width: ref.size?.width ?? 256, height: ref.size?.height ?? 256 };
+          if (finalImage) {
+            try {
+              const genMeta = await sharp(finalImage).metadata();
+              newSize = { width: genMeta.width ?? newSize.width, height: genMeta.height ?? newSize.height };
+            } catch {
+              // use default
+            }
+          }
 
-          return { uuid, newImagePath: outputImagePath, newMetaPath: outputMetaPath };
+          uuidToGenerated.set(uuid, { 
+            newImagePath: outputImagePath, 
+            newMetaPath: outputMetaPath, 
+            skipped, 
+            versionId, 
+            projectSkipped, 
+            formalizedMismatch,
+            prompt: componentPrompt,
+            creativity: compCreativity ?? 5,
+            oldSize: { width: ref.size?.width ?? 256, height: ref.size?.height ?? 256 },
+            newSize,
+          });
+          versionInfo.set(uuid, { skipped, versionId, projectSkipped, formalizedMismatch });
+
+          return { uuid, newImagePath: outputImagePath, newMetaPath: outputMetaPath, prompt: componentPrompt, creativity: compCreativity ?? 5, oldSize: { width: ref.size?.width ?? 256, height: ref.size?.height ?? 256 }, newSize };
         } catch (err) {
           warnings.push(`Failed to generate ${ref.nodeName}: ${err instanceof Error ? err.message : String(err)}`);
           return null;
@@ -351,7 +536,14 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
 
     const genResults = await Promise.all(generateTasks);
     for (const result of genResults) {
-      if (result) uuidToGenerated.set(result.uuid, { newImagePath: result.newImagePath, newMetaPath: result.newMetaPath });
+      if (result) uuidToGenerated.set(result.uuid, { 
+        newImagePath: result.newImagePath, 
+        newMetaPath: result.newMetaPath,
+        prompt: result.prompt,
+        creativity: result.creativity,
+        oldSize: result.oldSize,
+        newSize: result.newSize,
+      });
     }
 
     // Save version manifest
@@ -361,7 +553,15 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
     const tasks = parseResult.spriteFrames.map((ref) => {
       const generated = uuidToGenerated.get(ref.spriteFrameUuid);
       if (!generated) return null;
-      return { ref, newImagePath: generated.newImagePath, newMetaPath: generated.newMetaPath };
+      return { 
+        ref, 
+        newImagePath: generated.newImagePath, 
+        newMetaPath: generated.newMetaPath,
+        prompt: generated.prompt,
+        creativity: generated.creativity,
+        oldSize: generated.oldSize,
+        newSize: generated.newSize,
+      };
     });
 
     const results = await Promise.all(tasks);
@@ -394,12 +594,23 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
           colorMapping.set(colorRef.nodeId, { ...shifted, a: colorRef.color.a });
         }
       }
-      console.log(`   🎨 Color shift applied: ${colorMapping.size} colors → target hue ${Math.round(targetHue.h)}°`);
+      log.info(`🎨 Color shift applied: ${colorMapping.size} colors → target hue ${Math.round(targetHue.h)}°`);
     }
 
     // 7. Generate diff report
     const diffReporter = new DiffReporter();
     const diffReportPath = join(workspace.getTaskDir(), 'diff-report.html');
+    const assetInfo = new Map<string, { prompt: string; creativity: number; oldSize?: { width: number; height: number }; newSize?: { width: number; height: number } }>();
+    for (const asset of generatedAssets) {
+      if (asset.prompt) {
+        assetInfo.set(asset.ref.spriteFrameUuid, {
+          prompt: asset.prompt,
+          creativity: asset.creativity ?? (creativity ?? 5),
+          oldSize: asset.oldSize,
+          newSize: asset.newSize,
+        });
+      }
+    }
     await diffReporter.generate({
       refs: parseResult.spriteFrames,
       originalDir: originalsDir,
@@ -417,9 +628,9 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
       colorMapping,
       prompt,
       versionInfo,
-      layoutText,
-      layoutAdvice: layoutAdviceResult,
-      layoutNodesJson: JSON.stringify(parseResult.layouts.nodes),
+      assetInfo,
+      projectState,
+      styleVersionId: currentStyleId,
     });
 
     // 8. Write prefab
@@ -433,17 +644,54 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
       const backupPath = join(workspace.getTaskDir(), basename(prefabPath) + '.backup');
       await copyFile(prefabPath, backupPath);
 
+      // Register rollback: restore original prefab if fatal error occurs after write
+      errorHandler.registerRollback({
+        description: 'Restore original prefab from backup',
+        execute: async () => {
+          if (existsSync(backupPath)) {
+            await copyFile(backupPath, prefabPath);
+            log.info('🔄 Rolled back prefab to original');
+          }
+        },
+      });
+
       await writer.write({ parseResult, spriteMapping, colorMapping, layoutPatches, outputPath: prefabPath });
-      console.log(`   ✏️ Prefab written: ${prefabPath.replace(projectPath, '')}`);
+      log.info(`✏️ Prefab written: ${prefabPath.replace(projectPath, '')}`);
       if (layoutPatches && layoutPatches.size > 0) {
-        console.log(`   📐 Layout patches applied: ${layoutPatches.size} nodes`);
+        log.info(`📐 Layout patches applied: ${layoutPatches.size} nodes`);
       }
     } else if (dryRun && generatedAssets.length > 0) {
-      console.log(`   📝 Dry run — prefab NOT modified (see diff report for preview)`);
+      log.info('📝 Dry run — prefab NOT modified (see diff report for preview)');
     }
 
+    // Write task info for potential later apply
+    const taskInfoPath = join(workspace.getTaskDir(), 'task-info.json');
+    const taskInfo = {
+      prefabPath,
+      projectPath,
+      prompt,
+      model: modelType,
+      creativity: creativity ?? 5,
+      apiBaseUrl: options.apiBaseUrl ?? '',
+      styleVersionId: currentStyleId,
+      generatedAssets: generatedAssets.map((a) => ({
+        uuid: a.ref.spriteFrameUuid,
+        relativePath: relative(projectPath, assetResolver.resolve(a.ref.spriteFrameUuid) ?? a.newImagePath).replace(/\\/g, '/'),
+        nodeName: a.ref.nodeName,
+        newImagePath: a.newImagePath,
+        newMetaPath: a.newMetaPath,
+        prompt: a.prompt,
+        creativity: a.creativity,
+        oldSize: a.oldSize,
+        newSize: a.newSize,
+      })),
+      skippedUuids,
+      dryRun,
+    };
+    await (await import('fs/promises')).writeFile(taskInfoPath, JSON.stringify(taskInfo, null, 2), 'utf-8');
+
     if (warnings.length > 0) {
-      for (const w of warnings) console.log(`   ⚠️ ${w}`);
+      for (const w of warnings) log.warn(w);
     }
 
     return {
@@ -455,8 +703,21 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
       diffReportPath,
       warnings: warnings.length > 0 ? warnings : undefined,
       layoutAdvicePath,
+      styleVersionId: currentStyleId,
+      skippedUuids: skippedUuids.length > 0 ? skippedUuids : undefined,
     };
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    log.error(`Process failed: ${message}`);
+
+    // Report any partial errors collected by ErrorHandler
+    const partialErrors = errorHandler.getPartialErrors();
+    if (partialErrors.length > 0) {
+      for (const pe of partialErrors) {
+        log.warn(`Partial failure: ${pe.componentName ?? 'unknown'} - ${pe.message}`);
+      }
+    }
+
     return {
       prefabPath,
       success: false,
@@ -464,7 +725,179 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
       totalCount: 0,
       workspaceDir: workspace.getTaskDir(),
       diffReportPath: '',
-      error: err instanceof Error ? err.message : String(err),
+      error: message,
     };
   }
+}
+
+/**
+ * 恢复生成图片的透明通道
+ *
+ * AI 图生图模型（如 wan2.7-image-pro）输出的是不透明 RGB 图片。
+ * 此函数根据 creativity 参数选择不同的透明度恢复策略：
+ *
+ * 1-3 (Preserve):  完全使用原始 alpha 作为硬 mask，形状完全不变
+ * 4-7 (Smart):     智能背景去除——自动检测背景色并去除，允许 AI 改变形状
+ * 8-10 (Free):     不做处理，直接输出 AI 原图
+ *
+ * @param creativity 1-10，创意自由度
+ */
+async function restoreAlphaChannel(sourceImage: Buffer, generatedImage: Buffer, creativity?: number): Promise<Buffer> {
+  const creativityLevel = Math.max(1, Math.min(10, creativity ?? 5));
+
+  // 模式 8-10: 完全自由，不做任何 alpha 处理
+  if (creativityLevel >= 8) {
+    const genMeta = await sharp(generatedImage).metadata();
+    const sourceMeta = await sharp(sourceImage).metadata();
+    const width = sourceMeta.width ?? genMeta.width ?? 256;
+    const height = sourceMeta.height ?? genMeta.height ?? 256;
+    // 只需确保尺寸一致
+    if (genMeta.width !== width || genMeta.height !== height) {
+      return await sharp(generatedImage)
+        .resize(width, height, { fit: 'fill' })
+        .png()
+        .toBuffer();
+    }
+    return generatedImage;
+  }
+
+  // 模式 1-3: 完全保留原始形状（硬 alpha mask）
+  if (creativityLevel <= 3) {
+    return restoreAlphaHard(sourceImage, generatedImage);
+  }
+
+  // 模式 4-7: 智能背景去除（允许 AI 在范围内自由发挥）
+  return restoreAlphaSmart(sourceImage, generatedImage, creativityLevel);
+}
+
+/** 硬 alpha mask：完全用原始图的 alpha 通道 */
+async function restoreAlphaHard(sourceImage: Buffer, generatedImage: Buffer): Promise<Buffer> {
+  const sourceMeta = await sharp(sourceImage).metadata();
+  const genMeta = await sharp(generatedImage).metadata();
+  const width = sourceMeta.width ?? genMeta.width ?? 256;
+  const height = sourceMeta.height ?? genMeta.height ?? 256;
+
+  let resizedGenerated = generatedImage;
+  if (genMeta.width !== width || genMeta.height !== height) {
+    resizedGenerated = await sharp(generatedImage).resize(width, height, { fit: 'fill' }).toBuffer();
+  }
+
+  const sourceRaw = await sharp(sourceImage).resize(width, height, { fit: 'fill' }).raw().ensureAlpha().toBuffer({ resolveWithObject: true });
+  const genRaw = await sharp(resizedGenerated).raw().ensureAlpha().toBuffer({ resolveWithObject: true });
+
+  const pixelCount = width * height;
+  const output = Buffer.alloc(pixelCount * 4);
+  for (let i = 0; i < pixelCount; i++) {
+    const idx = i * 4;
+    output[idx + 0] = genRaw.data[idx + 0];
+    output[idx + 1] = genRaw.data[idx + 1];
+    output[idx + 2] = genRaw.data[idx + 2];
+    output[idx + 3] = sourceRaw.data[idx + 3];
+  }
+
+  return sharp(output, { raw: { width, height, channels: 4 } }).png().toBuffer();
+}
+
+/**
+ * 智能背景去除（基于原图 alpha，允许 AI 在空白区域自由发挥）
+ *
+ * 核心策略：
+ * 1. 用原图 alpha 保护主体（不会误抠）
+ * 2. 在原图 alpha=0 的区域采样背景色（确保采到的是真背景）
+ * 3. 原图 alpha=0 的像素中，颜色明显不是背景的 → AI 新生成的装饰，保留
+ * 4. 边缘用 smoothstep 做自然过渡（不用 blur，避免条纹 artifact）
+ */
+async function restoreAlphaSmart(sourceImage: Buffer, generatedImage: Buffer, creativityLevel: number): Promise<Buffer> {
+  const sourceMeta = await sharp(sourceImage).metadata();
+  const genMeta = await sharp(generatedImage).metadata();
+  const width = sourceMeta.width ?? genMeta.width ?? 256;
+  const height = sourceMeta.height ?? genMeta.height ?? 256;
+
+  // 确保尺寸一致
+  let resizedGenerated = generatedImage;
+  if (genMeta.width !== width || genMeta.height !== height) {
+    resizedGenerated = await sharp(generatedImage).resize(width, height, { fit: 'fill' }).toBuffer();
+  }
+
+  // 提取原图 alpha + 生成图 RGBA
+  const sourceRaw = await sharp(sourceImage).resize(width, height, { fit: 'fill' }).raw().ensureAlpha().toBuffer({ resolveWithObject: true });
+  const genRaw = await sharp(resizedGenerated).raw().ensureAlpha().toBuffer({ resolveWithObject: true });
+  const sData = sourceRaw.data;
+  const gData = genRaw.data;
+
+  // 1. 在原图 alpha=0 的区域采样背景色（中位数，鲁棒）
+  const bgSamples: Array<[number, number, number]> = [];
+  for (let i = 0; i < width * height; i++) {
+    if (sData[i * 4 + 3] === 0) {
+      bgSamples.push([gData[i * 4], gData[i * 4 + 1], gData[i * 4 + 2]]);
+    }
+  }
+
+  let bgR: number, bgG: number, bgB: number;
+  if (bgSamples.length >= 5) {
+    bgR = median(bgSamples.map(s => s[0]));
+    bgG = median(bgSamples.map(s => s[1]));
+    bgB = median(bgSamples.map(s => s[2]));
+  } else {
+    // 原图没有透明像素，fallback 到边缘采样
+    const edgeSamples: Array<[number, number, number]> = [];
+    for (let x = 0; x < width; x++) {
+      edgeSamples.push([gData[x * 4], gData[x * 4 + 1], gData[x * 4 + 2]]);
+      edgeSamples.push([gData[((height - 1) * width + x) * 4], gData[((height - 1) * width + x) * 4 + 1], gData[((height - 1) * width + x) * 4 + 2]]);
+    }
+    for (let y = 0; y < height; y++) {
+      edgeSamples.push([gData[(y * width) * 4], gData[(y * width) * 4 + 1], gData[(y * width) * 4 + 2]]);
+      edgeSamples.push([gData[(y * width + width - 1) * 4], gData[(y * width + width - 1) * 4 + 1], gData[(y * width + width - 1) * 4 + 2]]);
+    }
+    bgR = median(edgeSamples.map(s => s[0]));
+    bgG = median(edgeSamples.map(s => s[1]));
+    bgB = median(edgeSamples.map(s => s[2]));
+  }
+
+  // 2. 参数
+  // creativity 4: 保守，threshold=25，只保留明显的新内容
+  // creativity 7: 激进，threshold=60，保留更多新内容
+  const threshold = 25 + (creativityLevel - 4) * 12;   // 25 ~ 61
+
+  // 3. 构建 alpha mask
+  const output = Buffer.alloc(width * height * 4);
+
+  for (let i = 0; i < width * height; i++) {
+    const idx = i * 4;
+    const r = gData[idx], g = gData[idx + 1], b = gData[idx + 2];
+    const sourceAlpha = sData[idx + 3];
+
+    output[idx] = r;
+    output[idx + 1] = g;
+    output[idx + 2] = b;
+
+    if (sourceAlpha > 0) {
+      // 原图有内容 → 保留（但用原图 alpha 做边缘过渡，更自然）
+      output[idx + 3] = sourceAlpha;
+    } else {
+      // 原图透明 → 检查是否是 AI 新生成的内容
+      const dist = Math.sqrt((r - bgR) ** 2 + (g - bgG) ** 2 + (b - bgB) ** 2);
+      if (dist < threshold) {
+        // 接近背景色 → 背景残留，透明
+        const t = dist / threshold;
+        const smooth = t * t * (3 - 2 * t);
+        output[idx + 3] = Math.round(smooth * 100); // 最多保留少量 alpha，避免硬边
+      } else {
+        // AI 在空白区域生成了新内容 → 根据 creativity 保留
+        // creativity 4: 只保留明显不同的（alpha 较低）
+        // creativity 7: 保留更多（alpha 较高）
+        const t = Math.min(1, (dist - threshold) / threshold);
+        const maxAlpha = Math.round(((creativityLevel - 4) / 3) * 255);
+        output[idx + 3] = Math.round(t * maxAlpha);
+      }
+    }
+  }
+
+  return sharp(output, { raw: { width, height, channels: 4 } }).png().toBuffer();
+}
+
+function median(arr: number[]): number {
+  const sorted = [...arr].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? Math.round((sorted[mid - 1] + sorted[mid]) / 2) : sorted[mid];
 }

@@ -22,10 +22,12 @@ export interface PreviewOptions extends GenerationOptions {
 }
 
 export interface ComponentOptions extends GenerationOptions {
-  /** 风格锚定参考图（母版或参考风格图） */
-  referenceImage: Buffer;
+  /** 风格锚定参考图（母版或参考风格图），可选 */
+  referenceImage?: Buffer;
   /** 原组件图（用于 img2img） */
   sourceImage: Buffer;
+  /** 创意自由度 1-10（用于调整 prompt 约束强度） */
+  creativity?: number;
 }
 
 /**

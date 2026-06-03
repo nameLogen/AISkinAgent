@@ -118,7 +118,9 @@ export class ComfyUIAdapter implements AISkinGenerator {
   async generateComponent(options: ComponentOptions): Promise<Buffer> {
     const ts = Date.now();
     const sourceName = await this.uploadImage(options.sourceImage, `source_${ts}.png`);
-    const refName = await this.uploadImage(options.referenceImage, `ref_${ts}.png`);
+    const refName = options.referenceImage
+      ? await this.uploadImage(options.referenceImage, `ref_${ts}.png`)
+      : undefined;
 
     const workflow = this.loadWorkflow();
     const wf = this.applyOptions(workflow, {

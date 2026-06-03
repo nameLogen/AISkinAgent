@@ -1,6 +1,7 @@
 import { readFile, readdir, writeFile } from 'fs/promises';
 import { join } from 'path';
 import { existsSync, readFileSync } from 'fs';
+import { compatLogger as log } from '../logger.js';
 
 /** 缓存文件路径 */
 const CACHE_FILE = '.asset-resolver-cache.json';
@@ -48,7 +49,7 @@ export class AssetResolver {
               this.metaPathMap.set(uuid, path);
             }
           }
-          console.log(`AssetResolver: loaded ${this.uuidMap.size} mappings from cache (${(performance.now() - start).toFixed(0)}ms)`);
+          log.info(`AssetResolver: loaded ${this.uuidMap.size} mappings from cache (${(performance.now() - start).toFixed(0)}ms)`);
           return;
         }
         // Cache expired, rebuild
@@ -110,7 +111,7 @@ export class AssetResolver {
     }
 
     const elapsed = (performance.now() - start).toFixed(0);
-    console.log(
+    log.info(
       `AssetResolver: loaded ${this.uuidMap.size} UUID mappings (${metaFiles.length} meta files, ${elapsed}ms)`
     );
 

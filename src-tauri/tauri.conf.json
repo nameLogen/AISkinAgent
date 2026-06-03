@@ -6,7 +6,7 @@
     "beforeDevCommand": "node scripts/dev-server.js",
     "beforeBuildCommand": "",
     "frontendDist": "../ui",
-    "devUrl": "http://localhost:1420"
+    "devUrl": "http://localhost:3000"
   },
   "app": {
     "withGlobalTauri": true,
@@ -22,8 +22,16 @@
       }
     ],
     "security": {
-      "csp": null,
-      "dangerousDisableAssetCspModification": true
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self' 'unsafe-inline'",
+        "style-src": "'self' 'unsafe-inline'",
+        "img-src": "'self' blob: data:",
+        "connect-src": "'self'",
+        "font-src": "'self'",
+        "frame-src": "'self' blob:"
+      },
+      "capabilities": ["default"]
     }
   },
   "bundle": {
