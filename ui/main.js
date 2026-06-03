@@ -533,7 +533,7 @@ async function renderPreviewImages(data) {
           </span>
         </td>
         <td class="col-prompt">
-          <textarea class="prompt-input" placeholder="组件提示词（默认使用全局提示词）..." rows="2">${escapeHtml(globalPrompt)}</textarea>
+          <textarea class="prompt-input" placeholder="留空使用全局提示词..." rows="2"></textarea>
         </td>
         <td class="col-image generated-col" data-generated="empty" data-file-path="" title="生成后点击打开文件位置">
           <span style="color:var(--text-dim);font-size:11px;">-</span>
@@ -794,7 +794,8 @@ async function loadTaskPreview(taskId) {
         creativity: String(info.creativity ?? 5),
         components: (info.generatedAssets || []).map(a => ({
           uuid: a.uuid,
-          prompt: a.prompt ?? info.prompt,
+          // If component prompt equals global prompt, save as empty (will use global)
+          prompt: (a.prompt && a.prompt !== info.prompt) ? a.prompt : '',
           creativity: String(a.creativity ?? info.creativity ?? 5),
           newSize: a.newSize ? `${a.newSize.width}x${a.newSize.height}` : '',
         })),
