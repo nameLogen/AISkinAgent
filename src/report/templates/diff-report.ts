@@ -13,6 +13,7 @@ export interface DiffReportTemplateData {
   generatedDir: string;
   styleVersionId: string;
   formalizedCount: number;
+  localFormalizedUuids: string[];
 }
 
 export function buildDiffHtml(data: DiffReportTemplateData): string {
@@ -25,6 +26,7 @@ export function buildDiffHtml(data: DiffReportTemplateData): string {
     generatedDir,
     styleVersionId,
     formalizedCount,
+    localFormalizedUuids,
   } = data;
 
   const generatedCount = refsCount - formalizedCount;
@@ -40,7 +42,9 @@ export function buildDiffHtml(data: DiffReportTemplateData): string {
     h2 { font-size: 16px; margin-top: 30px; margin-bottom: 10px; }
     h3 { font-size: 14px; margin: 0 0 12px 0; color: #333; }
     .info { color: #666; margin-bottom: 20px; }
-    table { width: 100%; border-collapse: collapse; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.1); margin-bottom: 20px; }
+    .table-wrapper { max-height: 480px; overflow-y: auto; border: 1px solid #eee; border-radius: 6px; margin-bottom: 20px; }
+    .table-wrapper table { width: 100%; border-collapse: collapse; background: #fff; box-shadow: none; margin-bottom: 0; }
+    .table-wrapper thead th { position: sticky; top: 0; z-index: 10; }
     th { background: #333; color: #fff; padding: 10px; text-align: left; font-weight: 500; }
     td { padding: 10px; border-bottom: 1px solid #eee; vertical-align: top; }
     tr:hover { background: #fafafa; }
@@ -57,7 +61,12 @@ export function buildDiffHtml(data: DiffReportTemplateData): string {
     .badge.failed { background: #f8d7da; color: #721c24; }
     .badge.retried { background: #fff3cd; color: #856404; }
     .badge.formalized { background: #d4edda; color: #155724; }
+    .badge.local-formalized { background: #e3f2fd; color: #1565c0; }
     .badge.mismatch { background: #fff3cd; color: #856404; }
+    .btn-row-apply { padding: 4px 10px; border: 1px solid #28a745; background: #fff; color: #28a745; border-radius: 4px; cursor: pointer; font-size: 12px; }
+    .btn-row-apply:hover { background: #28a745; color: #fff; }
+    .btn-row-apply:disabled { border-color: #ccc; color: #999; cursor: not-allowed; background: #f5f5f5; }
+    td.action-cell { text-align: center; }
     .badge.creativity { background: #e3f2fd; color: #1565c0; }
     .image img { max-width: 120px; max-height: 120px; border: 1px solid #ddd; border-radius: 4px; }
     td.image { cursor: pointer; position: relative; }
@@ -187,21 +196,24 @@ export function buildDiffHtml(data: DiffReportTemplateData): string {
 
     <div class="status-bar" id="statusBar"></div>
 
-    <table>
-      <thead>
-        <tr>
-          <th style="width:32px;text-align:center;"><input type="checkbox" id="headerCheckbox" onclick="toggleHeaderCheckbox()"></th>
-          <th>组件名</th>
-          <th>类型</th>
-          <th>尺寸</th>
-          <th>原始</th>
-          <th>生成</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${rows.join('')}
-      </tbody>
-    </table>
+    <div class="table-wrapper">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:32px;text-align:center;"><input type="checkbox" id="headerCheckbox" onclick="toggleHeaderCheckbox()"></th>
+            <th>组件名</th>
+            <th>类型</th>
+            <th>尺寸</th>
+            <th>原始</th>
+            <th>生成</th>
+            <th style="width:60px;text-align:center;">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows.join('')}
+        </tbody>
+      </table>
+    </div>
     ${colorSection}
 
     <div class="apply-panel">
@@ -336,6 +348,38 @@ export function buildDiffHtml(data: DiffReportTemplateData): string {
       // CLI mode: show command hint
       showStatus('CLI 模式: 请运行 --apply 命令（功能待实现）', 'error');
     }
+
+    function applySingle(uuid) {
+      doApply([uuid]);
+    }
+
+    // Listen for apply-complete message from parent
+    window.addEventListener('message', function(e) {
+      if (e.data && e.data.type === 'apply-complete') {
+        if (e.data.success) {
+          showStatus('✅ ' + e.data.message, 'success');
+          // Update UI: mark applied uuids as formalized
+          if (e.data.uuids) {
+            for (const u of e.data.uuids) {
+              const row = document.querySelector('tr[data-uuid="' + u + '"]');
+              if (row) {
+                const cb = row.querySelector('.row-checkbox');
+                if (cb) { cb.disabled = true; cb.checked = true; }
+                row.classList.add('formalized');
+                // Update action cell: show local-formalized badge + replace button
+                const actionCell = row.querySelector('td.action-cell');
+                if (actionCell) {
+                  actionCell.innerHTML = '<span class="badge local-formalized">✓ 本地正式</span><button class="btn-row-apply" onclick="applySingle(\'' + u + '\')" title="重新应用以覆盖旧资源">↻ 覆盖</button>';
+                }
+              }
+            }
+          }
+          updateSelectedCount();
+        } else {
+          showStatus('❌ ' + e.data.message, 'error');
+        }
+      }
+    });
 
     // Click image cells to open file location (select the file in explorer)
     document.querySelectorAll('td.image').forEach(function(td) {

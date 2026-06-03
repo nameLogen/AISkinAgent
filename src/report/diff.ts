@@ -34,6 +34,8 @@ export interface DiffReportOptions {
   styleVersionId?: string;
   /** 可选：资源生成信息（uuid → {prompt, creativity, oldSize, newSize}） */
   assetInfo?: Map<string, { prompt: string; creativity: number; oldSize?: { width: number; height: number }; newSize?: { width: number; height: number } }>;
+  /** 可选：当前已正式化的 UUID 列表（用于显示本地正式化状态） */
+  localFormalizedUuids?: string[];
 
 }
 
@@ -43,7 +45,7 @@ export interface DiffReportOptions {
  */
 export class DiffReporter {
   async generate(options: DiffReportOptions): Promise<void> {
-    const { refs, originalDir, generatedDir, outputPath, taskId, fileNameResolver, colorMapping, prompt, versionInfo, projectState, styleVersionId, assetInfo } = options;
+    const { refs, originalDir, generatedDir, outputPath, taskId, fileNameResolver, colorMapping, prompt, versionInfo, projectState, styleVersionId, assetInfo, localFormalizedUuids } = options;
 
     const resolveFileName = fileNameResolver ?? ((ref: SpriteFrameRef) => `${ref.nodeName}_${ref.nodeId}`);
 
@@ -89,6 +91,7 @@ export class DiffReporter {
         }
 
         const isAlreadyFormalized = vInfo?.projectSkipped ?? false;
+        const isLocalFormalized = localFormalizedUuids?.includes(ref.spriteFrameUuid) ?? false;
         const checkboxDisabled = isAlreadyFormalized ? 'disabled checked' : '';
         const rowClass = isAlreadyFormalized ? (vInfo?.formalizedMismatch ? 'mismatch' : 'formalized') : '';
 
@@ -116,6 +119,12 @@ export class DiffReporter {
             <td class="size">${sizeDisplay}</td>
             <td class="image" data-img-type="original" data-file-path="${originalPath.replace(/\\/g, '/')}">${originalCell}</td>
             <td class="image" data-img-type="generated" data-file-path="${generatedPath.replace(/\\/g, '/')}">${generatedCell}</td>
+            <td class="action-cell">
+              ${isLocalFormalized
+                ? '<span class="badge local-formalized">✓ 本地正式</span><button class="btn-row-apply" onclick="applySingle(\'' + ref.spriteFrameUuid + '\')" title="重新应用以覆盖旧资源">↻ 覆盖</button>'
+                : `<button class="btn-row-apply" onclick="applySingle('${ref.spriteFrameUuid}')">应用</button>`
+              }
+            </td>
           </tr>
         `;
       })
@@ -166,6 +175,7 @@ export class DiffReporter {
       generatedDir: generatedDir.replace(/\\/g, '/'),
       styleVersionId: styleVersionId ?? 'unknown',
       formalizedCount,
+      localFormalizedUuids: localFormalizedUuids ?? [],
     });
 
     const { writeFile } = await import('fs/promises');

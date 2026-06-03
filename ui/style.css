@@ -714,6 +714,9 @@ input[type="range"]::-moz-range-thumb {
 }
 
 /* Tree View */
+.tree-folder-children {
+  padding-left: 14px;
+}
 .tree-folder-header:hover,
 .tree-file:hover {
   background: var(--bg-input);

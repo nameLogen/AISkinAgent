@@ -281,6 +281,23 @@ async fn open_directory(path: String) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn delete_path(path: String) -> Result<(), String> {
+    let abs = resolve_path(&path)?;
+    let meta = tokio::fs::metadata(&abs)
+        .await
+        .map_err(|e| e.to_string())?;
+    if meta.is_dir() {
+        tokio::fs::remove_dir_all(&abs)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        tokio::fs::remove_file(&abs)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -295,6 +312,7 @@ fn main() {
             list_workspace_tasks,
             open_directory,
             read_image_base64,
+            delete_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

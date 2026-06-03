@@ -4,6 +4,7 @@ let listen;
 
 let isRunning = false;
 let outputBuffer = [];
+let currentDiffTaskDir = null;
 
 // ── Utilities ──
 function debounce(fn, ms) {
@@ -76,17 +77,15 @@ function setupListeners() {
     el.addEventListener('change', saveFormState);
   });
 
-  // Listen for messages from diff-report iframe (open directory / apply)
-  window.addEventListener('message', async (e) => {
-    if (e.data?.type === 'open-directory' && e.data?.path) {
+  // Diff panel image click: open directory (delegation)
+  document.getElementById('diffContainer').addEventListener('click', async (e) => {
+    const cell = e.target.closest('td.diff-image');
+    if (cell && cell.dataset.filePath) {
       try {
-        await invoke('open_directory', { path: e.data.path });
+        await invoke('open_directory', { path: cell.dataset.filePath });
       } catch (err) {
         appendTerminal(`打开目录失败: ${err}`, 'error');
       }
-    }
-    if (e.data?.type === 'apply-formalized' && e.data?.uuids) {
-      await handleApplyFromDiff(e.data);
     }
   });
 }
@@ -508,6 +507,18 @@ async function renderPreviewImages(data) {
     return;
   }
 
+  // Load formalized assets for marking
+  let formalizedUuids = new Set();
+  try {
+    const assetsJson = await invoke('read_file', { path: `${projectPath}/.cocos-ai-skin/formalized-assets.json` });
+    const assets = JSON.parse(assetsJson);
+    for (const key of Object.keys(assets)) {
+      formalizedUuids.add(key);
+    }
+  } catch {
+    // no formalized assets
+  }
+
   // Phase 1: Render table skeleton with placeholder images (fast, no IPC)
   let html = '';
   for (let i = 0; i < data.spriteFrames.length; i++) {
@@ -518,10 +529,14 @@ async function renderPreviewImages(data) {
     if (ref.isSliced) badges.push('<span class="badge sliced">9-SLICE</span>');
     if (ref.isHidden) badges.push('<span class="badge hidden">HIDDEN</span>');
 
+    const isFormalized = formalizedUuids.has(ref.uuid);
+    const formalizedBadge = isFormalized ? '<span class="badge formalized" style="background:#d4edda;color:#155724;margin-left:4px;">✓ 正式</span>' : '';
+    const rowBg = isFormalized ? 'background:rgba(78,201,176,0.08);' : '';
+
     html += `
-      <tr data-uuid="${ref.uuid}" data-index="${i}">
+      <tr data-uuid="${ref.uuid}" data-index="${i}" data-formalized="${isFormalized}" style="${rowBg}">
         <td class="col-path">
-          <div style="font-weight:600;font-size:12px;">${escapeHtml(ref.nodeName)}</div>
+          <div style="font-weight:600;font-size:12px;">${escapeHtml(ref.nodeName)}${formalizedBadge}</div>
           <div style="color:var(--text-dim);font-size:11px;word-break:break-all;">${escapeHtml(ref.relativePath)}</div>
           ${badges.join('')}
         </td>
@@ -543,6 +558,10 @@ async function renderPreviewImages(data) {
             <label style="font-size:11px;color:var(--text-dim);white-space:nowrap;">创意度</label>
             <input type="range" class="creativity-slider" min="1" max="10" value="${globalCreativity}" oninput="this.nextElementSibling.textContent=this.value">
             <span class="creativity-value">${globalCreativity}</span>
+          </div>
+          <div class="action-row" style="margin-top:4px;">
+            <input type="checkbox" class="force-regenerate" title="强制重新生成（忽略正式化缓存）" ${isFormalized ? '' : 'disabled'}>
+            <span style="font-size:11px;color:var(--text-dim);">强制生成</span>
           </div>
           <div class="action-row">
             <button onclick="regenerateSingle('${ref.uuid}', ${i})">🔄 重新生成</button>
@@ -714,12 +733,13 @@ function collectPreviewConfig() {
     const promptInput = row.querySelector('.prompt-input');
     const creativitySlider = row.querySelector('.creativity-slider');
     const newSize = row.querySelector('.new-size');
+    const forceRegenerate = row.querySelector('.force-regenerate');
     configs.push({
       uuid,
       prompt: promptInput?.value ?? '',
-      // override removed — prompt text is used directly
       creativity: creativitySlider?.value ?? '1',
       newSize: newSize?.value ?? '',
+      forceRegenerate: forceRegenerate?.checked ?? false,
     });
   });
   return configs;
@@ -747,12 +767,16 @@ function restorePreviewConfig(components) {
     const creativitySlider = row.querySelector('.creativity-slider');
     const newSize = row.querySelector('.new-size');
     const creativityValue = row.querySelector('.creativity-value');
+    const forceRegenerate = row.querySelector('.force-regenerate');
     if (promptInput) promptInput.value = cfg.prompt ?? '';
     if (creativitySlider) {
       creativitySlider.value = cfg.creativity ?? '1';
       if (creativityValue) creativityValue.textContent = cfg.creativity ?? '1';
     }
     if (newSize) newSize.value = cfg.newSize ?? '';
+    if (forceRegenerate && cfg.forceRegenerate !== undefined) {
+      forceRegenerate.checked = cfg.forceRegenerate;
+    }
   }
 }
 
@@ -942,10 +966,9 @@ async function loadLastResult() {
         // If preview table is already rendered, update generated column immediately
         updateGeneratedColumn();
       }
-      if (last.diffReportPath) {
-        // Load diff report into iframe
-        const diffPath = last.diffReportPath.replace(/\\/g, '/');
-        document.getElementById('diffFrame').src = diffPath;
+      if (last.workspaceDir) {
+        // Load diff panel dynamically from task-info.json
+        await loadDiffPanel(last.workspaceDir);
         switchTab('diff');
       }
     }
@@ -1013,6 +1036,7 @@ async function loadHistory() {
           <button class="btn" onclick="previewTask('${task}')">查看 Diff</button>
           <button class="btn" onclick="previewLayout('${task}')">查看布局</button>
           <button class="btn" onclick="openTaskDir('${task}')">打开目录</button>
+          <button class="btn" style="background:#dc3545;color:#fff;margin-left:auto;" onclick="deleteTask('${task}')">🗑️ 删除</button>
         </div>
       `;
       container.appendChild(card);
@@ -1024,10 +1048,7 @@ async function loadHistory() {
 
 async function previewTask(taskName) {
   try {
-    const path = `workspace/${taskName}/diff-report.html`;
-    const html = await invoke('read_file', { path });
-    const frame = document.getElementById('diffFrame');
-    frame.srcdoc = html;
+    await loadDiffPanel(`workspace/${taskName}`);
     switchTab('diff');
   } catch (err) {
     alert(`加载报告失败: ${err}`);
@@ -1071,8 +1092,8 @@ async function previewLayout(taskName) {
       content += '<p style="color:var(--text-dim)">无布局调整建议</p>';
     }
 
-    const frame = document.getElementById('diffFrame');
-    frame.srcdoc = `<!DOCTYPE html><html><head><style>body{font-family:system-ui,sans-serif;padding:20px;max-width:900px;margin:0 auto;color:#333;}h3{margin-top:24px;border-bottom:2px solid #e0e0e0;padding-bottom:8px;}pre{white-space:pre-wrap;word-break:break-all;}</style></head><body>${content}</body></html>`;
+    const container = document.getElementById('diffContainer');
+    container.innerHTML = `<div style="padding:20px;max-width:900px;margin:0 auto;color:var(--text);font-family:system-ui,sans-serif;">${content}</div>`;
     switchTab('diff');
   } catch (err) {
     alert(`加载布局信息失败: ${err}`);
@@ -1100,6 +1121,51 @@ async function openTaskDir(taskName) {
   }
 }
 
+function showConfirmDialog(message, onConfirm) {
+  const dialog = document.getElementById('confirmDialog');
+  const msgEl = document.getElementById('confirmMessage');
+  const okBtn = document.getElementById('confirmOk');
+  const cancelBtn = document.getElementById('confirmCancel');
+
+  msgEl.textContent = message;
+  dialog.style.display = 'flex';
+
+  const cleanup = () => {
+    dialog.style.display = 'none';
+    okBtn.onclick = null;
+    cancelBtn.onclick = null;
+  };
+
+  okBtn.onclick = () => { cleanup(); onConfirm(); };
+  cancelBtn.onclick = cleanup;
+}
+
+async function deleteTask(taskName) {
+  showConfirmDialog(
+    `确定要删除任务 "${taskName}" 吗？\n\n此操作将永久删除该任务的所有文件（生成的图片、备份、报告等），不可恢复。`,
+    async () => {
+      try {
+        await invoke('delete_path', { path: `workspace/${taskName}` });
+        // Also clean up apply-uuids temp file if exists
+        try {
+          await invoke('delete_path', { path: `workspace/${taskName}-apply-uuids.json` });
+        } catch {
+          // ignore if not exists
+        }
+        appendTerminal(`🗑️ 已删除任务: ${taskName}`, 'warning');
+        await loadHistory();
+        // If the deleted task was currently displayed, clear diff panel
+        if (currentDiffTaskDir && currentDiffTaskDir.includes(taskName)) {
+          currentDiffTaskDir = null;
+          document.getElementById('diffContainer').innerHTML = '<p style="color:var(--text-dim);padding:40px;text-align:center;">运行换皮流程后将在此显示 Diff 报告。</p>';
+        }
+      } catch (err) {
+        alert(`删除任务失败: ${err}`);
+      }
+    }
+  );
+}
+
 // ── Apply from Diff Report ──
 async function handleApplyFromDiff(data) {
   const projectPath = document.getElementById('projectPath').value.trim();
@@ -1110,18 +1176,22 @@ async function handleApplyFromDiff(data) {
     return;
   }
 
-  // Find the latest task from last-result.json
+  // Use current diff task dir if available, otherwise fall back to last-result.json
   let taskId = null;
-  try {
-    const jsonStr = await invoke('read_file', { path: 'workspace/last-result.json' });
-    const result = JSON.parse(jsonStr);
-    if (result.results && result.results.length > 0) {
-      const last = result.results[result.results.length - 1];
-      taskId = last.workspaceDir.split(/[/\\]/).pop();
+  if (currentDiffTaskDir) {
+    taskId = currentDiffTaskDir.split(/[/\\]/).pop();
+  } else {
+    try {
+      const jsonStr = await invoke('read_file', { path: 'workspace/last-result.json' });
+      const result = JSON.parse(jsonStr);
+      if (result.results && result.results.length > 0) {
+        const last = result.results[result.results.length - 1];
+        taskId = last.workspaceDir.split(/[/\\]/).pop();
+      }
+    } catch {
+      alert('无法读取任务信息');
+      return;
     }
-  } catch {
-    alert('无法读取任务信息');
-    return;
   }
 
   if (!taskId) {
@@ -1153,12 +1223,409 @@ async function handleApplyFromDiff(data) {
     if (result.exit_code === 0) {
       appendTerminal('✅ 应用成功', 'success');
       loadFormalized();
+      // Refresh diff panel to show updated formalization states
+      if (currentDiffTaskDir) {
+        await loadDiffPanel(currentDiffTaskDir);
+      }
     } else {
       appendTerminal(`❌ 应用失败: ${result.stderr || '未知错误'}`, 'error');
     }
   } catch (err) {
     appendTerminal(`❌ 应用失败: ${err}`, 'error');
   }
+}
+
+// ── Diff Panel (Dynamic Rendering) ──
+
+let diffRowsCache = [];
+
+async function loadDiffPanel(taskDir) {
+  currentDiffTaskDir = taskDir;
+  const container = document.getElementById('diffContainer');
+  container.innerHTML = '<p style="color:var(--text-dim);padding:40px;text-align:center;">加载 Diff 报告中...</p>';
+
+  try {
+    const taskInfoPath = taskDir.replace(/\\/g, '/') + '/task-info.json';
+    const taskInfoRaw = await invoke('read_file', { path: taskInfoPath });
+    const taskInfo = JSON.parse(taskInfoRaw);
+
+    // Load current formalized assets from project
+    let formalizedUuids = [];
+    try {
+      const projectPath = taskInfo.projectPath;
+      const assetsRaw = await invoke('read_file', { path: `${projectPath}/.cocos-ai-skin/formalized-assets.json` });
+      const assets = JSON.parse(assetsRaw);
+      formalizedUuids = Object.keys(assets);
+    } catch {
+      // no formalized assets
+    }
+
+    const rows = buildDiffRows(taskInfo, formalizedUuids);
+    diffRowsCache = rows;
+    container.innerHTML = renderDiffPanel(rows, taskInfo);
+
+    // Bind checkbox events via delegation
+    container.querySelector('#diffTableBody').addEventListener('change', (e) => {
+      if (e.target.classList.contains('row-checkbox')) {
+        diffUpdateSelectedCount();
+      }
+    });
+    diffUpdateSelectedCount();
+
+    // Load images asynchronously
+    await loadDiffImages(rows, taskDir, taskInfo.projectPath);
+  } catch (err) {
+    container.innerHTML = `<p style="color:var(--error);padding:40px;text-align:center;">加载 Diff 报告失败: ${escapeHtml(String(err))}</p>`;
+  }
+}
+
+function buildDiffRows(taskInfo, formalizedUuids) {
+  const { generatedAssets, spriteFrames, skippedUuids = [], failedUuids = [], mismatchUuids = [], cachedUuids = [], originalsDir } = taskInfo;
+
+  // Map uuid -> first generated asset
+  const genMap = new Map();
+  for (const a of generatedAssets) {
+    if (!genMap.has(a.uuid)) genMap.set(a.uuid, a);
+  }
+
+  // Merge sprite frame refs by uuid
+  const refMap = new Map();
+  for (const sf of spriteFrames || []) {
+    if (!refMap.has(sf.uuid)) {
+      refMap.set(sf.uuid, {
+        nodeNames: new Set([sf.nodeName]),
+        componentTypes: new Set([sf.componentType]),
+        isSliced: sf.isSliced,
+        isHidden: sf.isHidden,
+      });
+    } else {
+      const existing = refMap.get(sf.uuid);
+      existing.nodeNames.add(sf.nodeName);
+      existing.componentTypes.add(sf.componentType);
+      existing.isSliced = existing.isSliced || sf.isSliced;
+      existing.isHidden = existing.isHidden || sf.isHidden;
+    }
+  }
+
+  const rows = [];
+  for (const [uuid, ref] of refMap.entries()) {
+    const gen = genMap.get(uuid);
+    const relativePath = gen?.relativePath || '';
+    const fileName = relativePath.split('/').pop() || uuid.slice(0, 8);
+
+    let status = 'generated';
+    if (failedUuids.includes(uuid)) status = 'failed';
+    else if (mismatchUuids.includes(uuid)) status = 'mismatch';
+    else if (skippedUuids.includes(uuid)) status = 'skipped';
+    else if (cachedUuids.includes(uuid)) status = 'cached';
+
+    rows.push({
+      uuid,
+      relativePath,
+      fileName,
+      nodeNames: Array.from(ref.nodeNames),
+      componentTypes: Array.from(ref.componentTypes),
+      isSliced: ref.isSliced,
+      isHidden: ref.isHidden,
+      prompt: gen?.prompt || taskInfo.prompt || '',
+      creativity: gen?.creativity ?? taskInfo.creativity ?? 5,
+      oldSize: gen?.oldSize || { width: 0, height: 0 },
+      newSize: gen?.newSize || { width: 0, height: 0 },
+      status,
+      originalPath: relativePath ? `${originalsDir}/${relativePath}` : '',
+      generatedPath: gen?.newImagePath || '',
+      isFormalized: formalizedUuids.includes(uuid),
+    });
+  }
+
+  return rows;
+}
+
+function renderDiffPanel(rows, taskInfo) {
+  const styleId = taskInfo.styleVersionId || 'unknown';
+  const totalCount = rows.length;
+  const formalizedCount = rows.filter(r => r.status === 'skipped' || r.status === 'mismatch').length;
+  const failedCount = rows.filter(r => r.status === 'failed').length;
+  const applyableCount = totalCount - formalizedCount;
+
+  const rowHtml = rows.map(r => {
+    const nodeNameBadges = r.nodeNames.map(n => `<span class="badge node-name">${escapeHtml(n)}</span>`).join('');
+    const statusBadge = r.status === 'failed' ? '<span class="badge failed">FAIL</span>'
+      : r.status === 'mismatch' ? '<span class="badge mismatch">⚠️ 风格变更</span>'
+      : r.status === 'skipped' ? '<span class="badge formalized">✓ 正式化</span>'
+      : r.status === 'cached' ? '<span class="badge cached">ACTIVE</span>'
+      : '';
+    const slicedBadge = r.isSliced ? '<span class="badge sliced">9-SLICE</span>' : '';
+    const hiddenBadge = r.isHidden ? '<span class="badge hidden">HIDDEN</span>' : '';
+    const promptShort = r.prompt.length > 40 ? r.prompt.slice(0, 40) + '…' : r.prompt;
+    const sizeDisplay = r.oldSize.width && r.newSize.width
+      ? `${r.oldSize.width}×${r.oldSize.height} → ${r.newSize.width}×${r.newSize.height}`
+      : '?';
+    const isAlreadyFormalized = r.status === 'skipped' || r.status === 'mismatch' || r.isFormalized;
+    const checkboxDisabled = isAlreadyFormalized ? 'disabled checked' : '';
+    const rowClass = isAlreadyFormalized ? (r.status === 'mismatch' ? 'mismatch' : 'formalized') : '';
+    const actionCell = isAlreadyFormalized
+      ? `<span class="badge local-formalized">✓ 本地正式</span><button class="btn-row-apply" onclick="diffApplySingle('${r.uuid}')" title="重新应用以覆盖旧资源">↻ 覆盖</button>`
+      : `<button class="btn-row-apply" onclick="diffApplySingle('${r.uuid}')">应用</button>`;
+
+    return `
+      <tr class="${rowClass}" data-uuid="${r.uuid}">
+        <td class="checkbox-cell"><input type="checkbox" class="row-checkbox" data-uuid="${r.uuid}" ${checkboxDisabled}></td>
+        <td class="info-cell">
+          <div class="file-name">${escapeHtml(r.fileName)} ${statusBadge}</div>
+          <div class="file-path">${escapeHtml(r.relativePath)}</div>
+          <div class="badges-row">${nodeNameBadges} ${slicedBadge} ${hiddenBadge}</div>
+          <div class="prompt-text" title="${escapeHtml(r.prompt)}">${escapeHtml(promptShort)}</div>
+        </td>
+        <td class="type-cell">${r.componentTypes.join(', ')}<br><span class="badge creativity">创意度 ${r.creativity}</span></td>
+        <td class="size-cell">${sizeDisplay}</td>
+        <td class="diff-image" data-img-type="original" data-uuid="${r.uuid}" data-file-path="${r.originalPath}">
+          <div class="img-placeholder">加载中...</div>
+        </td>
+        <td class="diff-image" data-img-type="generated" data-uuid="${r.uuid}" data-file-path="${r.generatedPath}">
+          <div class="img-placeholder">加载中...</div>
+        </td>
+        <td class="action-cell">${actionCell}</td>
+      </tr>
+    `;
+  }).join('');
+
+  return `
+    <style>
+      .diff-panel { display:flex;flex-direction:column;height:100%;overflow:hidden;font-family:system-ui,sans-serif; }
+      .diff-toolbar { display:flex;align-items:center;gap:12px;padding:12px 16px;background:var(--bg-elevated);border-bottom:1px solid var(--border); }
+      .diff-toolbar .toolbar-left { display:flex;gap:8px;align-items:center; }
+      .diff-toolbar .toolbar-right { margin-left:auto;display:flex;gap:8px;align-items:center; }
+      .diff-toolbar button { padding:6px 14px;border:1px solid var(--border);border-radius:4px;background:var(--bg);cursor:pointer;font-size:13px;color:var(--text); }
+      .diff-toolbar button:hover { background:var(--bg-hover); }
+      .diff-toolbar .style-info { font-size:12px;color:var(--text-dim);font-family:monospace; }
+      .diff-toolbar .count-info { font-size:13px;color:var(--text); }
+      .diff-toolbar .count-info .highlight { color:#28a745;font-weight:600; }
+      .diff-status-bar { padding:10px 16px;border-radius:4px;margin:8px 16px;font-size:13px;display:none; }
+      .diff-status-bar.visible { display:block; }
+      .diff-status-bar.success { background:#d4edda;color:#155724; }
+      .diff-status-bar.error { background:#f8d7da;color:#721c24; }
+      .diff-table-wrap { flex:1;overflow-y:auto;padding:0 16px; }
+      .diff-table-wrap table { width:100%;border-collapse:collapse;background:var(--bg-elevated); }
+      .diff-table-wrap th { background:var(--bg);color:var(--text);padding:10px;text-align:left;font-weight:600;font-size:13px;border-bottom:2px solid var(--border);position:sticky;top:0;z-index:10; }
+      .diff-table-wrap td { padding:10px;border-bottom:1px solid var(--border);vertical-align:top; }
+      .diff-table-wrap tr:hover { background:var(--bg-hover); }
+      .diff-table-wrap tr.formalized { background:rgba(40,167,69,0.08); }
+      .diff-table-wrap tr.mismatch { background:rgba(255,193,7,0.08); }
+      .diff-table-wrap .checkbox-cell { width:32px;text-align:center;padding:10px 4px; }
+      .diff-table-wrap .checkbox-cell input { width:18px;height:18px;cursor:pointer; }
+      .diff-table-wrap .checkbox-cell input:disabled { cursor:not-allowed;opacity:0.5; }
+      .diff-table-wrap .info-cell { min-width:280px; }
+      .diff-table-wrap .file-name { font-weight:600;font-size:14px;color:var(--text);margin-bottom:2px; }
+      .diff-table-wrap .file-path { font-size:12px;color:var(--text-dim);margin-bottom:4px;word-break:break-all; }
+      .diff-table-wrap .badges-row { margin-bottom:4px; }
+      .diff-table-wrap .prompt-text { font-size:11px;color:var(--text-dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:400px; }
+      .diff-table-wrap .type-cell { font-size:13px; }
+      .diff-table-wrap .size-cell { font-size:13px;font-family:monospace; }
+      .diff-table-wrap .diff-image { width:120px;text-align:center;cursor:pointer;position:relative; }
+      .diff-table-wrap .diff-image img { max-width:100px;max-height:100px;border:1px solid var(--border);border-radius:4px; }
+      .diff-table-wrap .diff-image .img-placeholder { width:100px;height:70px;display:flex;align-items:center;justify-content:center;border:2px dashed var(--border);border-radius:4px;color:var(--text-dim);font-size:11px; }
+      .diff-table-wrap .diff-image:hover img { box-shadow:0 0 0 2px #1976d2; }
+      .diff-table-wrap .diff-image:hover .img-placeholder { border-color:#1976d2;background:#f0f7ff; }
+      .diff-table-wrap .diff-image::after { opacity:0;transition:opacity 0.15s;pointer-events:none; }
+      .diff-table-wrap .diff-image:hover::after {
+        content:'📁 打开文件位置';position:absolute;bottom:4px;left:50%;transform:translateX(-50%);
+        background:rgba(0,0,0,0.75);color:#fff;padding:2px 8px;border-radius:4px;font-size:11px;white-space:nowrap;opacity:1;z-index:10;
+      }
+      .diff-table-wrap .action-cell { width:80px;text-align:center; }
+      .badge { display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;margin-right:4px;font-weight:600; }
+      .badge.node-name { background:var(--bg);color:var(--text-dim);border:1px solid var(--border); }
+      .badge.sliced { background:#fff3cd;color:#856404; }
+      .badge.hidden { background:#d1ecf1;color:#0c5460; }
+      .badge.cached { background:#d4edda;color:#155724; }
+      .badge.formalized { background:#d4edda;color:#155724; }
+      .badge.local-formalized { background:#e3f2fd;color:#1565c0; }
+      .badge.mismatch { background:#fff3cd;color:#856404; }
+      .badge.failed { background:#f8d7da;color:#721c24; }
+      .badge.creativity { background:#e3f2fd;color:#1565c0; }
+      .btn-row-apply { padding:4px 10px;border:1px solid #28a745;background:#fff;color:#28a745;border-radius:4px;cursor:pointer;font-size:12px; }
+      .btn-row-apply:hover { background:#28a745;color:#fff; }
+      .btn-row-apply:disabled { border-color:#ccc;color:#999;cursor:not-allowed;background:#f5f5f5; }
+      .apply-panel { background:var(--bg-elevated);padding:16px;border-top:1px solid var(--border);text-align:center; }
+      .apply-panel p { margin:0 0 10px;color:var(--text-dim);font-size:13px; }
+      .apply-panel .btn-apply { padding:10px 24px;margin:0 6px;font-size:14px;border:none;border-radius:6px;cursor:pointer;background:#28a745;color:#fff; }
+      .apply-panel .btn-apply:hover { background:#218838; }
+      .apply-panel .btn-apply:disabled { background:#6c757d;cursor:not-allowed; }
+      .apply-panel .btn-apply-all { background:#1976d2; }
+      .apply-panel .btn-apply-all:hover { background:#1565c0; }
+    </style>
+    <div class="diff-panel">
+      <div class="diff-toolbar">
+        <div class="toolbar-left">
+          <button onclick="diffSelectAll(true)">☑️ 全选</button>
+          <button onclick="diffSelectAll(false)">⬜ 取消全选</button>
+          <button onclick="diffInvertSelection()">🔄 反选</button>
+        </div>
+        <div class="toolbar-right">
+          <span class="style-info">版本: ${styleId}</span>
+          <span class="count-info">已选 <span class="highlight" id="diffSelectedCount">0</span> / ${applyableCount} 个可应用</span>
+          <button onclick="exportDiffHtml()" title="导出静态 HTML 报告">📄 导出 HTML</button>
+        </div>
+      </div>
+      <div class="diff-status-bar" id="diffStatusBar"></div>
+      <div class="diff-table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:32px;text-align:center;"><input type="checkbox" id="diffHeaderCheckbox" onclick="diffToggleHeader()"></th>
+              <th>图片</th>
+              <th style="width:90px;">类型</th>
+              <th style="width:110px;">尺寸</th>
+              <th style="width:120px;">原始</th>
+              <th style="width:120px;">生成</th>
+              <th style="width:80px;text-align:center;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="diffTableBody">
+            ${rowHtml}
+          </tbody>
+        </table>
+      </div>
+      <div class="apply-panel">
+        <p><span style="color:#28a745;font-weight:600;">${formalizedCount}</span> 个已正式化（自动跳过） | <span style="color:#1976d2;font-weight:600;">${applyableCount}</span> 个可应用${failedCount > 0 ? ` | <span style="color:#dc3545;font-weight:600;">${failedCount}</span> 个失败` : ''}</p>
+        <div style="display:flex;gap:12px;justify-content:center;flex-wrap:wrap;">
+          <button class="btn-apply btn-apply-all" id="diffBtnApplySelected" onclick="diffApplySelected()" disabled>✅ 应用选中资源到项目</button>
+          <button class="btn-apply" onclick="diffApplyAll()">📦 应用全部可应用资源</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+async function loadDiffImages(rows, taskDir, projectPath) {
+  const BATCH_SIZE = 5;
+
+  for (let i = 0; i < rows.length; i += BATCH_SIZE) {
+    const batch = rows.slice(i, i + BATCH_SIZE);
+    await Promise.all(batch.map(async (r) => {
+      // Original image
+      if (r.originalPath) {
+        try {
+          const b64 = await invoke('read_image_base64', { path: r.originalPath });
+          const cell = document.querySelector(`td.diff-image[data-uuid="${r.uuid}"][data-img-type="original"]`);
+          if (cell) cell.innerHTML = `<img src="data:image/png;base64,${b64}" alt="original" />`;
+        } catch {
+          const cell = document.querySelector(`td.diff-image[data-uuid="${r.uuid}"][data-img-type="original"]`);
+          if (cell) cell.innerHTML = '<div class="img-placeholder">未找到</div>';
+        }
+      }
+      // Generated image
+      if (r.generatedPath) {
+        try {
+          const b64 = await invoke('read_image_base64', { path: r.generatedPath });
+          const cell = document.querySelector(`td.diff-image[data-uuid="${r.uuid}"][data-img-type="generated"]`);
+          if (cell) cell.innerHTML = `<img src="data:image/png;base64,${b64}" alt="generated" />`;
+        } catch {
+          const cell = document.querySelector(`td.diff-image[data-uuid="${r.uuid}"][data-img-type="generated"]`);
+          if (cell) cell.innerHTML = '<div class="img-placeholder">未找到</div>';
+        }
+      }
+    }));
+    // Yield to main thread between batches
+    await new Promise(r => requestAnimationFrame(r));
+  }
+}
+
+// Checkbox management
+function diffGetCheckboxes() {
+  return document.querySelectorAll('#diffTableBody .row-checkbox:not(:disabled)');
+}
+
+function diffUpdateSelectedCount() {
+  const checked = document.querySelectorAll('#diffTableBody .row-checkbox:checked:not(:disabled)').length;
+  const el = document.getElementById('diffSelectedCount');
+  if (el) el.textContent = checked;
+  const btn = document.getElementById('diffBtnApplySelected');
+  if (btn) btn.disabled = checked === 0;
+
+  const all = diffGetCheckboxes();
+  const header = document.getElementById('diffHeaderCheckbox');
+  if (header) {
+    if (all.length === 0) {
+      header.indeterminate = false;
+      header.checked = false;
+    } else {
+      const allChecked = Array.from(all).every(cb => cb.checked);
+      const noneChecked = Array.from(all).every(cb => !cb.checked);
+      header.checked = allChecked;
+      header.indeterminate = !allChecked && !noneChecked;
+    }
+  }
+}
+
+function diffSelectAll(checked) {
+  diffGetCheckboxes().forEach(cb => cb.checked = checked);
+  diffUpdateSelectedCount();
+}
+
+function diffInvertSelection() {
+  diffGetCheckboxes().forEach(cb => cb.checked = !cb.checked);
+  diffUpdateSelectedCount();
+}
+
+function diffToggleHeader() {
+  const header = document.getElementById('diffHeaderCheckbox');
+  diffSelectAll(header.checked);
+}
+
+// Status bar
+function diffShowStatus(message, type) {
+  const bar = document.getElementById('diffStatusBar');
+  if (!bar) return;
+  bar.textContent = message;
+  bar.className = 'diff-status-bar visible ' + (type || '');
+}
+
+function diffHideStatus() {
+  const bar = document.getElementById('diffStatusBar');
+  if (bar) bar.className = 'diff-status-bar';
+}
+
+// Apply actions
+function diffGetSelectedUuids() {
+  return Array.from(document.querySelectorAll('#diffTableBody .row-checkbox:checked:not(:disabled)')).map(cb => cb.dataset.uuid);
+}
+
+function diffApplySelected() {
+  const uuids = diffGetSelectedUuids();
+  if (uuids.length === 0) {
+    diffShowStatus('请至少选择一个资源', 'error');
+    return;
+  }
+  diffDoApply(uuids);
+}
+
+function diffApplyAll() {
+  const all = diffGetCheckboxes();
+  if (all.length === 0) {
+    diffShowStatus('没有可应用的资源', 'error');
+    return;
+  }
+  const uuids = Array.from(all).map(cb => cb.dataset.uuid);
+  diffDoApply(uuids);
+}
+
+function diffApplySingle(uuid) {
+  diffDoApply([uuid]);
+}
+
+function diffDoApply(uuids) {
+  diffShowStatus(`正在应用 ${uuids.length} 个资源到项目...`);
+  handleApplyFromDiff({ uuids });
+}
+
+// Export static HTML (fallback to existing diff reporter via CLI)
+async function exportDiffHtml() {
+  if (!currentDiffTaskDir) {
+    alert('没有可导出的 Diff 报告');
+    return;
+  }
+  alert('导出功能待实现：将调用 CLI 重新生成静态 HTML 报告');
 }
 
 // ── Formalized Assets ──
@@ -1360,6 +1827,12 @@ function renderTreeView(assets, projectPath) {
 
   const treeData = buildTree(assets);
   tree.innerHTML = renderTreeNode(treeData, projectPath, '', 0);
+
+  // Load thumbnails for tree view files
+  tree.querySelectorAll('.formalized-thumb-small').forEach(el => {
+    const path = el.dataset.path;
+    if (path) loadThumbAsync(el, path);
+  });
 }
 
 function buildTree(assets) {
@@ -1389,7 +1862,6 @@ function renderTreeNode(node, projectPath, pathPrefix, depth) {
   dirs.sort();
 
   let html = '';
-  const indent = depth * 20;
 
   for (const dir of dirs) {
     const fullPath = pathPrefix ? `${pathPrefix}/${dir}` : dir;
@@ -1397,7 +1869,7 @@ function renderTreeNode(node, projectPath, pathPrefix, depth) {
     const childCount = countTreeItems(node[dir]);
 
     html += `
-      <div class="tree-folder" style="margin-left:${indent}px;">
+      <div class="tree-folder">
         <div class="tree-folder-header" onclick="toggleTreeFolder('${fullPath.replace(/'/g, "\\'")}')" style="display:flex;align-items:center;gap:6px;padding:4px 8px;cursor:pointer;border-radius:4px;user-select:none;">
           <span class="tree-toggle" style="font-size:11px;width:14px;text-align:center;color:var(--text-dim);display:inline-block;">${isExpanded ? '▼' : '▶'}</span>
           <span style="font-size:13px;">📁</span>
@@ -1414,7 +1886,7 @@ function renderTreeNode(node, projectPath, pathPrefix, depth) {
   for (const file of files) {
     const imagePath = `${projectPath}/${file.relativePath}`;
     html += `
-      <div class="tree-file" onclick="openFormalizedAsset('${imagePath.replace(/'/g, "\\'")}')" style="display:flex;align-items:center;gap:8px;padding:4px 8px;margin-left:${indent + 20}px;cursor:pointer;border-radius:4px;" title="${escapeHtml(file.relativePath)}">
+      <div class="tree-file" onclick="openFormalizedAsset('${imagePath.replace(/'/g, "\\'")}')" style="display:flex;align-items:center;gap:8px;padding:4px 8px;cursor:pointer;border-radius:4px;" title="${escapeHtml(file.relativePath)}">
         <div class="formalized-thumb-small" data-path="${imagePath.replace(/"/g, '&quot;')}" style="width:32px;height:32px;display:flex;align-items:center;justify-content:center;background:var(--bg);border-radius:4px;overflow:hidden;flex-shrink:0;">
           <span style="font-size:10px;color:var(--text-dim);">🖼</span>
         </div>

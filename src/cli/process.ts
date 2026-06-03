@@ -280,7 +280,7 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
     const MAX_RETRIES = Math.max(0, options.retries ?? 2);
 
     // Load per-component config if provided
-    let componentConfigMap = new Map<string, { prompt?: string; creativity?: number; newSize?: string }>();
+    let componentConfigMap = new Map<string, { prompt?: string; creativity?: number; newSize?: string; forceRegenerate?: boolean }>();
     if (componentConfig && existsSync(componentConfig)) {
       try {
         const configRaw = await readFile(componentConfig, 'utf-8');
@@ -292,6 +292,7 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
                 prompt: c.prompt,
                 creativity: c.creativity !== undefined ? Number(c.creativity) : undefined,
                 newSize: c.newSize,
+                forceRegenerate: c.forceRegenerate === true,
               });
             }
           }
@@ -329,7 +330,8 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
 
           // 1. Check project-level formalization (highest priority skip)
           const formalizedAsset = projectState.getFormalizedAsset(uuid);
-          if (!forceRegenerate && formalizedAsset) {
+          const compForceRegenerate = compCfg?.forceRegenerate ?? false;
+          if (!forceRegenerate && !compForceRegenerate && formalizedAsset) {
             const projectImagePath = join(projectPath, formalizedAsset.relativePath);
             const projectMetaPath = projectImagePath + '.meta';
             if (existsSync(projectImagePath)) {
@@ -631,6 +633,7 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
       assetInfo,
       projectState,
       styleVersionId: currentStyleId,
+      localFormalizedUuids: Object.keys(projectState['state']?.formalizedAssets ?? {}),
     });
 
     // 8. Write prefab
@@ -664,6 +667,14 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
       log.info('📝 Dry run — prefab NOT modified (see diff report for preview)');
     }
 
+    // Collect additional status info for frontend diff rendering
+    const failedUuids: string[] = [];
+    const mismatchUuids: string[] = [];
+    for (const [uuid, v] of versionInfo.entries()) {
+      if (v.failed) failedUuids.push(uuid);
+      if (v.formalizedMismatch) mismatchUuids.push(uuid);
+    }
+
     // Write task info for potential later apply
     const taskInfoPath = join(workspace.getTaskDir(), 'task-info.json');
     const taskInfo = {
@@ -685,7 +696,33 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
         oldSize: a.oldSize,
         newSize: a.newSize,
       })),
+      spriteFrames: parseResult.spriteFrames.map((ref) => ({
+        uuid: ref.spriteFrameUuid,
+        nodeName: ref.nodeName,
+        nodeId: ref.nodeId,
+        componentType: ref.componentType,
+        propertyPath: ref.propertyPath,
+        isSliced: ref.isSliced ?? false,
+        isHidden: ref.isHidden ?? false,
+        size: ref.size,
+      })),
       skippedUuids,
+      failedUuids,
+      mismatchUuids,
+      cachedUuids: Array.from(versionInfo.entries()).filter(([_, v]) => v.skipped && !v.projectSkipped).map(([uuid]) => uuid),
+      versionInfo: Object.fromEntries(
+        Array.from(versionInfo.entries()).map(([uuid, v]) => [
+          uuid,
+          {
+            skipped: v.skipped,
+            versionId: v.versionId,
+            failed: v.failed,
+            projectSkipped: v.projectSkipped,
+            formalizedMismatch: v.formalizedMismatch,
+          },
+        ])
+      ),
+      originalsDir: originalsDir.replace(/\\/g, '/'),
       dryRun,
     };
     await (await import('fs/promises')).writeFile(taskInfoPath, JSON.stringify(taskInfo, null, 2), 'utf-8');
