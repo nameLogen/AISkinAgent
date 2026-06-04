@@ -503,7 +503,8 @@ async function renderPreviewImages(data) {
   document.getElementById('previewImageCount').textContent = `共 ${data.totalImages} 张图片（已去重）/ ${data.totalNodes} 个节点`;
 
   if (data.spriteFrames.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--text-dim);padding:20px;">未找到图片资源</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--text-dim);padding:20px;">未找到图片资源</td></tr>';
+    updatePreviewRunButtonState();
     return;
   }
 
@@ -533,8 +534,15 @@ async function renderPreviewImages(data) {
     const formalizedBadge = isFormalized ? '<span class="badge formalized" style="background:#d4edda;color:#155724;margin-left:4px;">✓ 正式</span>' : '';
     const rowBg = isFormalized ? 'background:rgba(78,201,176,0.08);' : '';
 
+    // Checkbox: non-formalized default checked; formalized default unchecked + disabled
+    const checkboxChecked = isFormalized ? '' : 'checked';
+    const checkboxDisabled = isFormalized ? 'disabled' : '';
+
     html += `
       <tr data-uuid="${ref.uuid}" data-index="${i}" data-formalized="${isFormalized}" style="${rowBg}">
+        <td class="col-checkbox" style="width:36px;text-align:center;">
+          <input type="checkbox" class="row-checkbox" data-uuid="${ref.uuid}" ${checkboxChecked} ${checkboxDisabled} />
+        </td>
         <td class="col-path">
           <div style="font-weight:600;font-size:12px;">${escapeHtml(ref.nodeName)}${formalizedBadge}</div>
           <div style="color:var(--text-dim);font-size:11px;word-break:break-all;">${escapeHtml(ref.relativePath)}</div>
@@ -574,6 +582,28 @@ async function renderPreviewImages(data) {
     `;
   }
   tbody.innerHTML = html;
+
+  // Bind checkbox events + force-regenerate interaction
+  tbody.querySelectorAll('.row-checkbox').forEach(cb => {
+    cb.addEventListener('change', updatePreviewRunButtonState);
+  });
+  tbody.querySelectorAll('.force-regenerate').forEach(fcb => {
+    fcb.addEventListener('change', function() {
+      const row = this.closest('tr');
+      const isFormalized = row.dataset.formalized === 'true';
+      if (isFormalized) {
+        const cb = row.querySelector('.row-checkbox');
+        if (this.checked) {
+          cb.disabled = false;
+          if (!cb.checked) cb.checked = true;
+        } else {
+          cb.disabled = true;
+          cb.checked = false;
+        }
+        updatePreviewRunButtonState();
+      }
+    });
+  });
 
   // Attach click handlers early
   tbody.querySelectorAll('.col-image[data-file-path]').forEach(td => {
@@ -631,6 +661,56 @@ async function renderPreviewImages(data) {
   if (lastGeneratedDir) {
     await updateGeneratedColumn();
   }
+
+  updatePreviewRunButtonState();
+}
+
+// Preview checkbox management
+function previewGetCheckboxes() {
+  return document.querySelectorAll('#previewTableBody .row-checkbox:not(:disabled)');
+}
+
+function previewUpdateSelectedCount() {
+  const checked = document.querySelectorAll('#previewTableBody .row-checkbox:checked:not(:disabled)').length;
+  document.getElementById('previewSelectedCount').textContent = checked;
+
+  const all = previewGetCheckboxes();
+  const header = document.getElementById('previewHeaderCheckbox');
+  if (header) {
+    if (all.length === 0) {
+      header.indeterminate = false;
+      header.checked = false;
+    } else {
+      const allChecked = Array.from(all).every(cb => cb.checked);
+      const noneChecked = Array.from(all).every(cb => !cb.checked);
+      header.checked = allChecked;
+      header.indeterminate = !allChecked && !noneChecked;
+    }
+  }
+}
+
+function updatePreviewRunButtonState() {
+  previewUpdateSelectedCount();
+  const checked = document.querySelectorAll('#previewTableBody .row-checkbox:checked:not(:disabled)').length;
+  const runBtn = document.getElementById('runBtn');
+  if (runBtn) {
+    runBtn.disabled = checked === 0;
+  }
+}
+
+function previewSelectAll(checked) {
+  previewGetCheckboxes().forEach(cb => cb.checked = checked);
+  updatePreviewRunButtonState();
+}
+
+function previewInvertSelection() {
+  previewGetCheckboxes().forEach(cb => cb.checked = !cb.checked);
+  updatePreviewRunButtonState();
+}
+
+function previewToggleHeader() {
+  const header = document.getElementById('previewHeaderCheckbox');
+  previewSelectAll(header.checked);
 }
 
 function renderPreviewLayout(data) {
@@ -708,9 +788,12 @@ async function renderPreviewEditor(data) {
   }
 
   // Build HTML offscreen then swap (minimizes reflows)
+  console.log('[renderPreviewEditor] nodes count:', data.layouts.nodes.length, 'images count:', Object.keys(nodeImages).length);
   const html = buildLayoutEditorHtml(data.layouts.nodes, nodeImages);
+  console.log('[renderPreviewEditor] HTML length:', html.length);
   const wrapper = document.createElement('div');
   wrapper.innerHTML = html;
+  console.log('[renderPreviewEditor] script count:', wrapper.querySelectorAll('script').length);
 
   // Re-create script elements to trigger execution (innerHTML scripts don't run)
   wrapper.querySelectorAll('script').forEach(oldScript => {
@@ -722,6 +805,7 @@ async function renderPreviewEditor(data) {
 
   container.innerHTML = '';
   container.appendChild(wrapper);
+  console.log('[renderPreviewEditor] appended to container');
 }
 
 // ── Task Config Save / Restore ──
@@ -730,16 +814,19 @@ function collectPreviewConfig() {
   const configs = [];
   document.querySelectorAll('#previewTableBody tr[data-uuid]').forEach(row => {
     const uuid = row.dataset.uuid;
+    const checkbox = row.querySelector('.row-checkbox');
     const promptInput = row.querySelector('.prompt-input');
     const creativitySlider = row.querySelector('.creativity-slider');
     const newSize = row.querySelector('.new-size');
     const forceRegenerate = row.querySelector('.force-regenerate');
+    const isSelected = checkbox?.checked ?? false;
     configs.push({
       uuid,
       prompt: promptInput?.value ?? '',
       creativity: creativitySlider?.value ?? '1',
       newSize: newSize?.value ?? '',
       forceRegenerate: forceRegenerate?.checked ?? false,
+      skip: !isSelected,
     });
   });
   return configs;
@@ -949,8 +1036,153 @@ async function returnToWorkingPrefab() {
 }
 
 async function regenerateSingle(uuid, index) {
-  // TODO: implement single resource regeneration
-  alert('单资源重新生成功能即将实现');
+  if (isRunning) { alert('当前有任务正在运行，请等待完成'); return; }
+
+  const projectPath = document.getElementById('projectPath').value.trim();
+  const prefabPath = document.getElementById('prefabPath').value.trim();
+  const globalPrompt = document.getElementById('prompt').value.trim();
+  if (!projectPath || !prefabPath) { alert('请填写项目路径和 Prefab 路径'); return; }
+  if (!globalPrompt) { alert('请填写风格描述'); return; }
+
+  // Find row config
+  const tbody = document.getElementById('previewTableBody');
+  const row = tbody.querySelector(`tr[data-uuid="${uuid}"]`);
+  if (!row) { alert('未找到对应资源行'); return; }
+
+  const promptInput = row.querySelector('.prompt-input');
+  const creativitySlider = row.querySelector('.creativity-slider');
+  const newSize = row.querySelector('.new-size');
+  const forceRegenerate = row.querySelector('.force-regenerate');
+
+  const rowPrompt = promptInput?.value?.trim() || globalPrompt;
+  const rowCreativity = creativitySlider?.value ?? document.getElementById('creativity').value;
+  const rowNewSize = newSize?.value ?? '';
+
+  // Build component config: only target is selected & forced, others skipped
+  const allConfigs = collectPreviewConfig();
+  const singleConfig = allConfigs.map(c => ({
+    ...c,
+    skip: c.uuid !== uuid,
+    forceRegenerate: c.uuid === uuid ? true : (c.forceRegenerate ?? false),
+    prompt: c.uuid === uuid ? rowPrompt : c.prompt,
+    creativity: c.uuid === uuid ? rowCreativity : c.creativity,
+    newSize: c.uuid === uuid ? rowNewSize : c.newSize,
+  }));
+
+  const componentConfigPath = 'workspace/component-config-single.json';
+  try {
+    await invoke('write_file', {
+      path: componentConfigPath,
+      content: JSON.stringify({ components: singleConfig }, null, 2),
+    });
+  } catch (err) {
+    alert('写入单资源配置失败: ' + err);
+    return;
+  }
+
+  // Build CLI args (reuse run() logic but lightweight)
+  const args = [];
+  args.push('--component-config', componentConfigPath);
+
+  const prefabMode = document.querySelector('input[name="prefabMode"]:checked').value;
+  const relPath = prefabPath.replace(projectPath, '').replace(/^[/\\]/, '');
+  if (prefabMode === 'file') {
+    args.push('--prefab', relPath);
+  } else {
+    args.push('--prefab-dir', relPath);
+  }
+
+  args.push('--project', projectPath);
+  args.push('--prompt', globalPrompt);
+
+  const modelType = document.getElementById('modelType').value;
+  const apiKey = document.getElementById('apiKey').value.trim();
+  const apiUrl = document.getElementById('apiUrl').value.trim();
+  const bailianRegion = document.getElementById('bailianRegion').value;
+  const comfyuiUrl = document.getElementById('comfyuiUrl').value.trim();
+  const comfyuiWorkflow = document.getElementById('comfyuiWorkflow').value.trim();
+  const mock = document.getElementById('mock').checked;
+  const skipColors = document.getElementById('skipColors').checked;
+  const useTargetColor = document.getElementById('useTargetColor').checked;
+  const targetColor = document.getElementById('targetColor').value;
+  const concurrency = document.getElementById('concurrency').value;
+  const retries = document.getElementById('retries').value;
+
+  if (modelType === 'bailian') {
+    args.push('--bailian');
+    if (bailianRegion) args.push('--api-url', bailianRegion);
+  } else if (modelType === 'comfyui') {
+    args.push('--comfyui');
+    args.push('--comfyui-workflow', comfyuiWorkflow);
+    if (comfyuiUrl) args.push('--api-url', comfyuiUrl);
+  }
+  if (mock || modelType === 'mock') args.push('--mock');
+  if (apiKey) args.push('--api-key', apiKey);
+  if (apiUrl && modelType === 'image2') args.push('--api-url', apiUrl);
+  if (skipColors) args.push('--skip-colors');
+  if (useTargetColor) args.push('--target-color', targetColor);
+  if (concurrency) args.push('--concurrency', concurrency);
+  if (retries !== '' && retries !== undefined) args.push('--retries', retries);
+  args.push('--creativity', rowCreativity);
+  args.push('--preview-count', '0');
+  args.push('--auto-select', '0');
+  args.push('--force');
+  args.push('--output-json', 'workspace/last-single-result.json');
+
+  // Cost confirmation
+  const isRealApi = modelType !== 'mock' && !mock;
+  if (isRealApi && !confirm('单资源重新生成将强制调用 API 生成 1 张图片，确认继续?')) {
+    return;
+  }
+
+  // Update UI
+  const btn = row.querySelector('button[onclick^="regenerateSingle"]');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ 生成中...'; }
+  isRunning = true;
+
+  appendTerminal(`▶ 单资源重新生成: ${uuid.slice(0, 8)}...`, 'success');
+
+  try {
+    const result = await invoke('run_cli', { args });
+    appendTerminal(`✅ 单资源生成退出码: ${result.exit_code}`, result.exit_code === 0 ? 'success' : 'error');
+    if (result.stderr) appendTerminal(result.stderr, 'error');
+
+    if (result.exit_code === 0) {
+      // Load generated image from latest task output
+      try {
+        const resultJson = await invoke('read_file', { path: 'workspace/last-single-result.json' });
+        const resultData = JSON.parse(resultJson);
+        if (resultData.results && resultData.results.length > 0) {
+          const last = resultData.results[resultData.results.length - 1];
+          const outputDir = last.workspaceDir + '/output';
+          const ref = currentPreviewData.spriteFrames.find(r => r.uuid === uuid);
+          if (ref && ref.relativePath) {
+            const genPath = outputDir.replace(/\\/g, '/') + '/' + ref.relativePath;
+            const genCell = row.querySelector('.generated-col');
+            if (genCell) {
+              try {
+                const genImgData = await invoke('read_image_base64', { path: genPath });
+                genCell.innerHTML = `<img src="data:image/png;base64,${genImgData}" alt="generated" />`;
+                genCell.dataset.generated = 'loaded';
+                genCell.dataset.filePath = genPath;
+                genCell.style.cursor = 'pointer';
+                appendTerminal(`✅ 已更新预览: ${ref.nodeName}`, 'success');
+              } catch (imgErr) {
+                appendTerminal(`⚠️ 生成成功但加载图片失败: ${imgErr}`, 'warning');
+              }
+            }
+          }
+        }
+      } catch (parseErr) {
+        appendTerminal(`⚠️ 解析结果失败: ${parseErr}`, 'warning');
+      }
+    }
+  } catch (err) {
+    appendTerminal(`❌ 单资源生成失败: ${err}`, 'error');
+  } finally {
+    isRunning = false;
+    if (btn) { btn.disabled = false; btn.textContent = '🔄 重新生成'; }
+  }
 }
 
 // ── Results / Diff ──
@@ -1379,10 +1611,10 @@ function renderDiffPanel(rows, taskInfo) {
         </td>
         <td class="type-cell">${r.componentTypes.join(', ')}<br><span class="badge creativity">创意度 ${r.creativity}</span></td>
         <td class="size-cell">${sizeDisplay}</td>
-        <td class="diff-image" data-img-type="original" data-uuid="${r.uuid}" data-file-path="${r.originalPath}">
+        <td class="diff-image" data-img-type="original" data-uuid="${r.uuid}" data-file-path="${r.originalPath}" title="点击打开文件位置">
           <div class="img-placeholder">加载中...</div>
         </td>
-        <td class="diff-image" data-img-type="generated" data-uuid="${r.uuid}" data-file-path="${r.generatedPath}">
+        <td class="diff-image" data-img-type="generated" data-uuid="${r.uuid}" data-file-path="${r.generatedPath}" title="点击打开文件位置">
           <div class="img-placeholder">加载中...</div>
         </td>
         <td class="action-cell">${actionCell}</td>
@@ -1427,11 +1659,6 @@ function renderDiffPanel(rows, taskInfo) {
       .diff-table-wrap .diff-image .img-placeholder { width:100px;height:70px;display:flex;align-items:center;justify-content:center;border:2px dashed var(--border);border-radius:4px;color:var(--text-dim);font-size:11px; }
       .diff-table-wrap .diff-image:hover img { box-shadow:0 0 0 2px #1976d2; }
       .diff-table-wrap .diff-image:hover .img-placeholder { border-color:#1976d2;background:#f0f7ff; }
-      .diff-table-wrap .diff-image::after { opacity:0;transition:opacity 0.15s;pointer-events:none; }
-      .diff-table-wrap .diff-image:hover::after {
-        content:'📁 打开文件位置';position:absolute;bottom:4px;left:50%;transform:translateX(-50%);
-        background:rgba(0,0,0,0.75);color:#fff;padding:2px 8px;border-radius:4px;font-size:11px;white-space:nowrap;opacity:1;z-index:10;
-      }
       .diff-table-wrap .action-cell { width:80px;text-align:center; }
       .badge { display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;margin-right:4px;font-weight:600; }
       .badge.node-name { background:var(--bg);color:var(--text-dim);border:1px solid var(--border); }

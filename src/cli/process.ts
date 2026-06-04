@@ -280,7 +280,7 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
     const MAX_RETRIES = Math.max(0, options.retries ?? 2);
 
     // Load per-component config if provided
-    let componentConfigMap = new Map<string, { prompt?: string; creativity?: number; newSize?: string; forceRegenerate?: boolean }>();
+    let componentConfigMap = new Map<string, { prompt?: string; creativity?: number; newSize?: string; forceRegenerate?: boolean; skip?: boolean }>();
     if (componentConfig && existsSync(componentConfig)) {
       try {
         const configRaw = await readFile(componentConfig, 'utf-8');
@@ -293,6 +293,7 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
                 creativity: c.creativity !== undefined ? Number(c.creativity) : undefined,
                 newSize: c.newSize,
                 forceRegenerate: c.forceRegenerate === true,
+                skip: c.skip === true,
               });
             }
           }
@@ -307,6 +308,10 @@ export async function processPrefab(options: ProcessOptions): Promise<ProcessRes
       limit(async () => {
         try {
           const compCfg = componentConfigMap.get(uuid);
+          if (compCfg?.skip) {
+            log.info(`⏭️ Skipped ${ref.nodeName} (not selected in GUI)`);
+            return null;
+          }
           let componentPrompt = compCfg?.prompt?.trim() || prompt;
           let compCreativity = compCfg?.creativity ?? creativity;
           let finalImage: Buffer | null = null;

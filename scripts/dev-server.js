@@ -18,7 +18,12 @@ const MIME = {
 };
 
 const server = http.createServer((req, res) => {
-  let filePath = path.join(ROOT, req.url === '/' ? 'index.html' : req.url);
+  let filePath;
+  if (req.url.startsWith('/node_modules/')) {
+    filePath = path.join(__dirname, '..', req.url);
+  } else {
+    filePath = path.join(ROOT, req.url === '/' ? 'index.html' : req.url);
+  }
   const ext = path.extname(filePath).toLowerCase();
 
   if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {

@@ -198,6 +198,21 @@ async fn write_file(path: String, content: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn write_base64_file(path: String, content: String) -> Result<(), String> {
+    let abs = resolve_path(&path)?;
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &content)
+        .map_err(|e| e.to_string())?;
+    if let Some(parent) = abs.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    tokio::fs::write(&abs, bytes)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// List files in a directory matching a pattern
 #[tauri::command]
 async fn list_workspace_tasks() -> Result<Vec<String>, String> {
@@ -313,6 +328,7 @@ fn main() {
             open_directory,
             read_image_base64,
             delete_path,
+            write_base64_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -126,7 +126,7 @@
     </div>
 
     <div class="run-section" style="display:flex;gap:8px;">
-      <button class="btn btn-primary" id="runBtn" onclick="run()" style="flex:1;">
+      <button class="btn btn-primary" id="runBtn" onclick="run()" style="flex:1;" disabled>
         ▶ 开始换皮
       </button>
       <button class="btn" onclick="resetFormState()" title="清空所有缓存的配置">
@@ -163,12 +163,19 @@
         <div id="preview-panel-images" class="preview-tab-panel active" style="flex:1;overflow:auto;">
           <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
             <span id="previewImageCount" style="font-size:13px;color:var(--text-dim);"></span>
+            <div style="display:flex;gap:6px;align-items:center;margin-left:8px;">
+              <button class="btn" onclick="previewSelectAll(true)">☑️ 全选</button>
+              <button class="btn" onclick="previewSelectAll(false)">⬜ 取消全选</button>
+              <button class="btn" onclick="previewInvertSelection()">🔄 反选</button>
+            </div>
+            <span style="font-size:13px;color:var(--text);margin-left:8px;">已选 <span id="previewSelectedCount" style="color:#28a745;font-weight:600;">0</span> 个</span>
             <button class="btn" onclick="loadPrefabPreview()" style="margin-left:auto;">🔄 重新解析</button>
           </div>
           <div id="previewImageTable" style="padding:8px;">
             <table class="preview-table" id="previewTable">
               <thead>
                 <tr>
+                  <th style="width:36px;text-align:center;"><input type="checkbox" id="previewHeaderCheckbox" onclick="previewToggleHeader()"></th>
                   <th>路径</th>
                   <th>类型</th>
                   <th>尺寸</th>
@@ -246,6 +253,7 @@
     </div>
   </div>
 
+  <script src="/node_modules/html-to-image/dist/html-to-image.js"></script>
   <script src="layout-editor.js"></script>
   <script src="main.js"></script>
 </body>

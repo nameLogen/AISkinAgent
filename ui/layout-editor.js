@@ -5,8 +5,11 @@
 
 function buildLayoutEditorHtml(layoutNodesJson, nodeImages) {
   const adjustedList = JSON.stringify([]);
-  const nodesStr = JSON.stringify(layoutNodesJson ?? []);
-  const imagesStr = JSON.stringify(nodeImages ?? {});
+  // Escape </script> to prevent premature script tag closing in HTML
+  // Also handle case variations and whitespace: </script >, </SCRIPT>, etc.
+  const escapeScriptEnd = (s) => s.replace(/<\s*\/\s*script\s*>/gi, '<\\/script>');
+  const nodesStr = escapeScriptEnd(JSON.stringify(layoutNodesJson ?? []));
+  const imagesStr = escapeScriptEnd(JSON.stringify(nodeImages ?? {}));
 
   return `
     <div class="editor-container">
@@ -21,6 +24,10 @@ function buildLayoutEditorHtml(layoutNodesJson, nodeImages) {
         <div class="editor-toolbar">
           <button class="editor-btn small" onclick="editorUndo()" id="btnUndo" disabled>↩️ 撤销</button>
           <button class="editor-btn small" onclick="editorRedo()" id="btnRedo" disabled>↪️ 重做</button>
+          <button class="editor-btn small" onclick="editorToggleLabels()" id="btnToggleLabels">👁️ 显示文本</button>
+          <button class="editor-btn small" onclick="editorToggleEmpty()" id="btnToggleEmpty">👁️ 显示空节点</button>
+          <button class="editor-btn small" onclick="editorToggleBorders()" id="btnToggleBorders">👁️ 显示边框</button>
+          <button class="editor-btn small" onclick="editorScreenshot()" id="btnScreenshot">📷 截图</button>
         </div>
         <div class="editor-export">
           <h4>📋 人工调整 JSON</h4>
@@ -38,6 +45,9 @@ function buildLayoutEditorHtml(layoutNodesJson, nodeImages) {
         const CANVAS_W = 900;
         const CANVAS_H = 600;
 
+        console.log('[LayoutEditor] LAYOUT_NODES count:', LAYOUT_NODES.length);
+        console.log('[LayoutEditor] NODE_IMAGES keys:', Object.keys(NODE_IMAGES).length);
+
         const byId = new Map();
         const childrenOf = new Map();
         let rootNode = null;
@@ -52,6 +62,7 @@ function buildLayoutEditorHtml(layoutNodesJson, nodeImages) {
           }
         }
         if (!rootNode && LAYOUT_NODES.length) rootNode = LAYOUT_NODES[0];
+        console.log('[LayoutEditor] rootNode:', rootNode ? rootNode.nodeName + ' (' + rootNode.nodeId + ')' : 'null');
 
         function getWorldPos(node) {
           if (!node.parentId) {
@@ -169,9 +180,16 @@ function buildLayoutEditorHtml(layoutNodesJson, nodeImages) {
         function render() {
           canvas.innerHTML = '';
           computeDisplayOffsets();
+          console.log('[LayoutEditor] render() called, rootNode:', rootNode ? rootNode.nodeName : 'null');
+          if (!rootNode) {
+            console.error('[LayoutEditor] rootNode is null/undefined');
+            return;
+          }
           const queue = [rootNode];
+          let renderedCount = 0;
           while (queue.length) {
             const n = queue.shift();
+            if (!n) { console.error('[LayoutEditor] null node in queue'); continue; }
             const children = childrenOf.get(n.nodeId) || [];
             for (const c of children) queue.push(c);
 
@@ -185,8 +203,14 @@ function buildLayoutEditorHtml(layoutNodesJson, nodeImages) {
             const bottomWorld = world.y + off.y + disp.y - nh * n.anchor.y;
             const c = toCanvas(leftWorld, bottomWorld, nw, nh);
 
+            const isLabelNode = (n.componentTypes || []).some(t => new RegExp('Label|RichText|BitmapLabel', 'i').test(t));
+            if (labelsHidden && isLabelNode) continue;
+
+            const isEmptyNode = !NODE_IMAGES[n.nodeId] && !isLabelNode;
+            if (emptyHidden && isEmptyNode) continue;
+
             const div = document.createElement('div');
-            div.className = 'editor-node';
+            div.className = 'editor-node' + (bordersHidden ? ' no-border' : '');
             div.dataset.nodeId = n.nodeId;
             div.dataset.name = n.nodeName;
             const hasWidget = (n.componentTypes || []).some(t => t.includes('Widget'));
@@ -208,11 +232,14 @@ function buildLayoutEditorHtml(layoutNodesJson, nodeImages) {
               div.innerHTML = '<span class="node-label">' + escapeHtml(n.nodeName) + '</span><div class="resize-handle"></div>';
             }
             canvas.appendChild(div);
+            renderedCount++;
           }
+          console.log('[LayoutEditor] rendered', renderedCount, 'nodes');
+          console.log('[LayoutEditor] canvas child count:', canvas.children.length);
         }
 
         function escapeHtml(t) {
-          return t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+          return t.replace(new RegExp('&', 'g'), '&amp;').replace(new RegExp('<', 'g'), '&lt;').replace(new RegExp('>', 'g'), '&gt;');
         }
 
         function updateInfo() {
@@ -418,6 +445,63 @@ function buildLayoutEditorHtml(layoutNodesJson, nodeImages) {
 
         window.editorUndo = undo;
         window.editorRedo = redo;
+
+        let labelsHidden = true;
+        window.editorToggleLabels = function() {
+          labelsHidden = !labelsHidden;
+          const btn = document.getElementById('btnToggleLabels');
+          if (btn) btn.textContent = labelsHidden ? '👁️ 显示文本' : '👁️ 隐藏文本';
+          render();
+        };
+
+        let emptyHidden = true;
+        window.editorToggleEmpty = function() {
+          emptyHidden = !emptyHidden;
+          const btn = document.getElementById('btnToggleEmpty');
+          if (btn) btn.textContent = emptyHidden ? '👁️ 显示空节点' : '👁️ 隐藏空节点';
+          render();
+        };
+
+        let bordersHidden = true;
+        window.editorToggleBorders = function() {
+          bordersHidden = !bordersHidden;
+          const btn = document.getElementById('btnToggleBorders');
+          if (btn) btn.textContent = bordersHidden ? '👁️ 显示边框' : '👁️ 隐藏边框';
+          render();
+        };
+
+        window.editorScreenshot = async function() {
+          const btn = document.getElementById('btnScreenshot');
+          if (btn) { btn.disabled = true; btn.textContent = '⏳ 截图中...'; }
+          // Temporarily remove checkerboard background for clean screenshot
+          const originalBackground = canvas.style.background;
+          const originalBackgroundSize = canvas.style.backgroundSize;
+          const originalBackgroundPosition = canvas.style.backgroundPosition;
+          canvas.style.background = '#1a1a2e';
+          canvas.style.backgroundSize = '';
+          canvas.style.backgroundPosition = '';
+          try {
+            const htmlToImage = window.htmlToImage;
+            if (!htmlToImage || !htmlToImage.toPng) {
+              throw new Error('html-to-image 库未加载，请刷新页面重试');
+            }
+            const dataUrl = await htmlToImage.toPng(canvas, { pixelRatio: 2, backgroundColor: '#1a1a2e' });
+            const base64Content = dataUrl.replace(new RegExp('^data:image/png;base64,'), '');
+            const fileName = 'layout-screenshot-' + new Date().toISOString().split(':').join('-').split('.').join('-') + '.png';
+            const filePath = 'workspace/' + fileName;
+            await invoke('write_base64_file', { path: filePath, content: base64Content });
+            await invoke('open_directory', { path: filePath });
+            alert('✅ 截图已保存到: ' + filePath);
+          } catch (err) {
+            console.error('截图失败:', err);
+            alert('截图失败: ' + (err.message || String(err)));
+          } finally {
+            canvas.style.background = originalBackground;
+            canvas.style.backgroundSize = originalBackgroundSize;
+            canvas.style.backgroundPosition = originalBackgroundPosition;
+            if (btn) { btn.disabled = false; btn.textContent = '📷 截图'; }
+          }
+        };
 
         pushHistory();
         render();

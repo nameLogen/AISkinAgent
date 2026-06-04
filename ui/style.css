@@ -581,8 +581,8 @@ input[type="range"]::-moz-range-thumb {
 .editor-btn.secondary:hover { background: var(--border); }
 .editor-node {
   position: absolute;
-  border: none;
-  background: transparent;
+  border: 1px solid rgba(255,255,255,0.12);
+  background: rgba(40,40,40,0.3);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -592,6 +592,7 @@ input[type="range"]::-moz-range-thumb {
   overflow: hidden;
   box-sizing: border-box;
   transition: box-shadow 0.15s;
+  border-radius: 2px;
 }
 .editor-node:hover {
   box-shadow: 0 0 0 1px rgba(25, 118, 210, 0.5);
@@ -607,13 +608,13 @@ input[type="range"]::-moz-range-thumb {
 .editor-node .node-label {
   pointer-events: none;
   white-space: nowrap;
-  font-size: 10px;
-  color: var(--text);
-  font-weight: 500;
-  padding: 2px 6px;
-  background: rgba(0,0,0,0.45);
-  border-radius: 3px;
-  text-shadow: none;
+  font-size: 11px;
+  color: #fff;
+  font-weight: 600;
+  padding: 3px 8px;
+  background: rgba(0,0,0,0.6);
+  border-radius: 4px;
+  text-shadow: 0 1px 2px rgba(0,0,0,0.5);
 }
 .editor-node .resize-handle {
   position: absolute;
@@ -686,6 +687,25 @@ input[type="range"]::-moz-range-thumb {
 }
 .editor-node.inactive.has-image {
   opacity: 0.25;
+}
+
+.editor-node.no-border,
+.editor-node.no-border:hover,
+.editor-node.no-border.selected,
+.editor-node.no-border.widget-controlled:hover,
+.editor-node.no-border.widget-controlled.selected {
+  border: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+}
+.editor-node.no-border.has-image img {
+  border: none !important;
+}
+.editor-node.no-border .resize-handle {
+  display: none !important;
+}
+.editor-node.no-border .node-label {
+  display: none !important;
 }
 
 @media (max-width: 1200px) {
